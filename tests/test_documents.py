@@ -162,20 +162,23 @@ def test_page_arrows_preserve_text_input_and_stop_at_document_ends(reader, qapp,
     assert reader.ai.input.textCursor().blockNumber() == 1 and view.current_page == 0
 
 
-def test_continuous_pages_have_no_visible_gutter_or_shadow(reader, qapp):
+def test_page_separator_stays_narrow_at_all_zooms_with_white_sides(reader, qapp):
     view = reader.view
-    view.set_zoom(.75)
-    first, second = view.items_by_page
-    view.centerOn(second.pos())
-    qapp.processEvents()
-    screen = view.viewport().grab().toImage()
-    dpr = screen.devicePixelRatioF()
-    seam = round(view.mapFromScene(second.pos()).y() * dpr)
-    assert 8 < seam < screen.height() - 8
-    for x in (0, screen.width() // 2, screen.width() - 1):
-        assert all(screen.pixelColor(x, y).name() == "#ffffff" for y in range(seam - 6, seam + 7))
-    assert second.pos().y() == first.pos().y() + first.size.height()
-    assert first.pos().y() == 0
+    for zoom in (.75, 1.5, 3):
+        view.set_zoom(zoom)
+        first, second = view.items_by_page
+        view.centerOn(second.mapToScene(second.size.center()).x(), second.y())
+        qapp.processEvents()
+        screen = view.viewport().grab().toImage()
+        dpr = screen.devicePixelRatioF()
+        seam = round(view.mapFromScene(second.pos()).y() * dpr)
+        assert 12 * dpr < seam < screen.height() - 12 * dpr
+        rows = range(seam - round(10 * dpr), seam + round(4 * dpr))
+        gray = [y for y in rows if screen.pixelColor(screen.width() // 2, y).name() == "#eef0f3"]
+        assert 4 * dpr <= len(gray) <= 8 * dpr
+        assert screen.pixelColor(0, seam + round(3 * dpr)).name() == "#ffffff"
+        gap = (second.y() - first.y() - first.size.height()) * view.transform().m11()
+        assert abs(gap - 6) < .01 and first.y() == 0
 
 
 def test_compact_editor_and_composer_keep_actions_reachable(reader, qt_wait):

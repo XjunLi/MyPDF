@@ -92,6 +92,7 @@ class PdfView(QGraphicsView):
         self.viewport().setMouseTracking(True)
         self.mode, self.zoom, self.current_page = "select", 1.0, 0
         self.points_to_pixels = self.logicalDpiX() / 72.0
+        self.page_gap = 6 / self.points_to_pixels
         self.items_by_page = []
         self.renderer = PageRenderer(document)
         self.text_cache = OrderedDict()
@@ -130,6 +131,19 @@ class PdfView(QGraphicsView):
         for number in marked:
             if number < len(self.items_by_page):
                 self.items_by_page[number].update()
+
+    def drawBackground(self, painter, rect):
+        super().drawBackground(painter, rect)
+        start = max(1, self.page_at_y(rect.top()))
+        for number in range(start, len(self.items_by_page)):
+            page = self.items_by_page[number]
+            top = page.y() - self.page_gap
+            if top > rect.bottom():
+                break
+            previous = self.items_by_page[number - 1]
+            left = min(previous.x(), page.x())
+            right = max(previous.x() + previous.size.width(), page.x() + page.size.width())
+            painter.fillRect(QRectF(left, top, right - left, self.page_gap), QColor("#eef0f3"))
 
     def refresh_annotations(self, numbers):
         self.renderer.invalidate_pages(numbers)
@@ -175,9 +189,9 @@ class PdfView(QGraphicsView):
             item.setPos((maxwidth - p.rect.width) / 2, y)
             self.scene_obj.addItem(item)
             self.items_by_page.append(item)
-            y += p.rect.height
+            y += p.rect.height + self.page_gap
         # Allow the final row of the last page to clear scrollbar rounding.
-        self.scene_obj.setSceneRect(0, 0, maxwidth, y + 2)
+        self.scene_obj.setSceneRect(0, 0, maxwidth, y - self.page_gap + 2 / self.transform().m11())
         self.current_page = number
         if self.fit_mode:
             self.apply_fit(number)
@@ -252,15 +266,33 @@ class PdfView(QGraphicsView):
             return
         anchor = anchor or self.viewport().rect().center()
         before = self.mapToScene(anchor)
+        anchor_page = self.page_at_y(before.y())
         self.zoom = max(.15, min(5, value)) if manual else value
         if manual:
             self.fit_mode = None
             self.resize_timer.stop()
             self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         display_zoom = self.zoom * self.points_to_pixels
-        self.setTransform(QTransform.fromScale(display_zoom, display_zoom))
-        center = self.viewport().rect().center()
-        self.centerOn(before + QPointF((center.x() - anchor.x()) / display_zoom, (center.y() - anchor.y()) / display_zoom))
+        gap = 6 / display_zoom
+        gap_change = gap - self.page_gap
+        fitting = self.fitting
+        self.fitting = True
+        try:
+            self.setTransform(QTransform.fromScale(display_zoom, display_zoom))
+            # Keep a six-pixel separator and preserve the point under the
+            # zoom anchor while earlier page gaps change their scene height.
+            for number, item in enumerate(self.items_by_page):
+                item.setY(item.y() + number * gap_change)
+            self.page_gap = gap
+            if self.items_by_page:
+                last = self.items_by_page[-1]
+                self.scene_obj.setSceneRect(0, 0, self.sceneRect().width(), last.y() + last.size.height() + 2 / display_zoom)
+            before.setY(before.y() + anchor_page * gap_change)
+            center = self.viewport().rect().center()
+            self.centerOn(before + QPointF((center.x() - anchor.x()) / display_zoom, (center.y() - anchor.y()) / display_zoom))
+        finally:
+            self.fitting = fitting
+        self._page_at_center()
         self.zoomChanged.emit(self.zoom)
         self.viewport().update()
         if self.inline_editor: self.inline_editor.position()
@@ -290,6 +322,7 @@ class PdfView(QGraphicsView):
         center.setX(item.pos().x() + item.size.width() / 2)
         if self.fit_mode == "page" and viewport.size() != self.last_fit_viewport:
             center = item.mapToScene(item.size.center())
+        anchor_page, old_gap = self.page_at_y(center.y()), self.page_gap
         self.last_fit_viewport = viewport.size()
         self.fitting = True
         try:
@@ -301,7 +334,7 @@ class PdfView(QGraphicsView):
                 self.setHorizontalScrollBarPolicy(policy)
             if not math.isclose(scale, self.transform().m11(), rel_tol=1e-8):
                 self.set_zoom(scale / self.points_to_pixels, manual=False)
-            self.centerOn(center)
+            self.centerOn(center + QPointF(0, anchor_page * (self.page_gap - old_gap)))
         finally:
             self.fitting = False
 
@@ -320,12 +353,15 @@ class PdfView(QGraphicsView):
         else:
             super().wheelEvent(event)
 
+    def page_at_y(self, y):
+        return max(0, bisect_right(self.items_by_page, y + self.page_gap / 2, key=lambda item: item.y()) - 1)
+
     def _page_at_center(self):
         if self.inline_editor: self.inline_editor.position()
         if not self.items_by_page or self.rebuilding or self.fitting:
             return
         y = self.mapToScene(self.viewport().rect().center()).y()
-        number = max(0, bisect_right(self.items_by_page, y, key=lambda item: item.pos().y()) - 1)
+        number = self.page_at_y(y)
         if number != self.current_page:
             old_size = self.items_by_page[self.current_page].size.size()
             new_size = self.items_by_page[number].size.size()

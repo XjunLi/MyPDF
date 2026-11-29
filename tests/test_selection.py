@@ -137,16 +137,20 @@ def test_chinese_partial_selection(view, qapp):
 
 
 def test_ctrl_zoom_keeps_pointer_position_and_manual_zoom_cancels_pending_fit(view, qapp):
-    view.set_zoom(1.5)
-    view.goto(0, (100, 180, 200, 250))
-    anchor = QPoint(view.viewport().width()//2, view.viewport().height()//3)
-    before = view.mapToScene(anchor)
-    view.resize_timer.start(20)
-    view.set_zoom(1.8, anchor=anchor)
-    QTest.qWait(90)
-    after = view.mapToScene(anchor)
-    assert abs(before.y()-after.y()) < 2
-    assert view.zoom == 1.8
+    for _ in range(40):
+        view.document.doc.new_page(width=420, height=580)
+    view.rebuild(False)
+    for number in (0, 40):
+        view.set_zoom(1.5)
+        view.goto(number, (100, 180, 200, 250))
+        anchor = QPoint(view.viewport().width()//2, view.viewport().height()//3)
+        page, before = view.locate(anchor)
+        view.resize_timer.start(20)
+        view.set_zoom(1.8, anchor=anchor)
+        QTest.qWait(90)
+        after_page, after = view.locate(anchor)
+        assert page == after_page == number and abs(before.y - after.y) < 2
+        assert view.zoom == 1.8
 
 
 def test_selection_range_clamps_reversed_indices(document):
