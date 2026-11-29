@@ -96,7 +96,7 @@ def test_fit_modes_track_mixed_pages_and_viewport(reader, qapp, qt_wait):
         return view.mapFromScene(item.mapRectToScene(item.size)).boundingRect()
     def fits_width():
         width = view.items_by_page[view.current_page].size.width()
-        return abs((width + 64) * view.transform().m11() - (view.viewport().width() - 4)) < 1
+        return abs(width * view.transform().m11() - (view.viewport().width() - 4)) < 1
     def settle_fit(check):
         qapp.processEvents()  # Scroll bar visibility changes the usable viewport.
         qt_wait(lambda: not view.resize_timer.isActive() and check())
@@ -118,6 +118,64 @@ def test_fit_modes_track_mixed_pages_and_viewport(reader, qapp, qt_wait):
     reader.panel_actions["ai"].trigger()
     QTest.qWait(160)
     assert view.zoom == 1.25
+
+
+def test_page_arrows_preserve_text_input_and_stop_at_document_ends(reader, qapp, qt_wait):
+    from PySide6.QtGui import QTextCursor
+    view = reader.view
+    view.set_zoom(1.5)
+    view.goto(0)
+    view.setFocus()
+    QTest.keyClick(view, Qt.Key.Key_Down)
+    qt_wait(lambda: view.current_page == 1 and reader.page_spin.value() == 2)
+    view.verticalScrollBar().setValue(view.verticalScrollBar().maximum())
+    bottom = view.verticalScrollBar().value()
+    QTest.keyClick(view, Qt.Key.Key_Down)
+    assert view.verticalScrollBar().value() == bottom
+    QTest.keyClick(view, Qt.Key.Key_Up)
+    qt_wait(lambda: view.current_page == 0 and reader.page_spin.value() == 1)
+    top = view.verticalScrollBar().value()
+    QTest.keyClick(view, Qt.Key.Key_Up)
+    assert view.verticalScrollBar().value() == top
+    QTest.keyClick(view, Qt.Key.Key_PageDown)
+    assert view.verticalScrollBar().value() > top
+    view.goto(0)
+
+    view.begin_inline_text(0, (50, 200))
+    editor = view.inline_editor
+    editor.input.setPlainText("First line\nSecond line")
+    editor.input.moveCursor(QTextCursor.MoveOperation.Start)
+    editor.input.setFocus()
+    qapp.processEvents()
+    assert view.scene_obj.focusItem() is editor.proxy
+    QTest.keyClick(view, Qt.Key.Key_Down)
+    assert editor.input.textCursor().blockNumber() == 1
+    assert view.current_page == 0 and view.inline_editor is editor
+    assert not reader.document.dirty
+    view.finish_inline_text(cancel=True)
+
+    reader.show_panel("ai")
+    reader.ai.input.setPlainText("First line\nSecond line")
+    reader.ai.input.moveCursor(QTextCursor.MoveOperation.Start)
+    reader.ai.input.setFocus()
+    QTest.keyClick(reader.ai.input, Qt.Key.Key_Down)
+    assert reader.ai.input.textCursor().blockNumber() == 1 and view.current_page == 0
+
+
+def test_continuous_pages_have_no_visible_gutter_or_shadow(reader, qapp):
+    view = reader.view
+    view.set_zoom(.75)
+    first, second = view.items_by_page
+    view.centerOn(second.pos())
+    qapp.processEvents()
+    screen = view.viewport().grab().toImage()
+    dpr = screen.devicePixelRatioF()
+    seam = round(view.mapFromScene(second.pos()).y() * dpr)
+    assert 8 < seam < screen.height() - 8
+    for x in (0, screen.width() // 2, screen.width() - 1):
+        assert all(screen.pixelColor(x, y).name() == "#ffffff" for y in range(seam - 6, seam + 7))
+    assert second.pos().y() == first.pos().y() + first.size.height()
+    assert first.pos().y() == 0
 
 
 def test_compact_editor_and_composer_keep_actions_reachable(reader, qt_wait):

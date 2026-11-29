@@ -24,10 +24,9 @@ class PageItem(QGraphicsItem):
         self.size = qrect(viewer.document.doc[number].rect)
 
     def boundingRect(self):
-        return self.size.adjusted(-3, -2, 5, 6)
+        return self.size
 
     def paint(self, painter, option, widget=None):
-        painter.fillRect(self.size.translated(1.5, 2.5), QColor("#d9dce0"))
         painter.fillRect(self.size, Qt.GlobalColor.white)
         try:
             area = option.exposedRect.intersected(self.size)
@@ -82,7 +81,7 @@ class PdfView(QGraphicsView):
         self.document = document
         self.scene_obj = QGraphicsScene(self)
         self.setScene(self.scene_obj)
-        self.setBackgroundBrush(QColor("#edeef0"))
+        self.setBackgroundBrush(Qt.GlobalColor.white)
         self.setFrameShape(QGraphicsView.Shape.NoFrame)
         self.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
         self.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
@@ -170,14 +169,15 @@ class PdfView(QGraphicsView):
             self.rebuilding = False
             return
         maxwidth = max(p.rect.width for p in self.document.doc)
-        y = 24
+        y = 0
         for n, p in enumerate(self.document.doc):
             item = PageItem(self, n)
-            item.setPos(32 + (maxwidth - p.rect.width) / 2, y)
+            item.setPos((maxwidth - p.rect.width) / 2, y)
             self.scene_obj.addItem(item)
             self.items_by_page.append(item)
-            y += p.rect.height + 24
-        self.scene_obj.setSceneRect(0, 0, maxwidth + 64, y)
+            y += p.rect.height
+        # Allow the final row of the last page to clear scrollbar rounding.
+        self.scene_obj.setSceneRect(0, 0, maxwidth, y + 2)
         self.current_page = number
         if self.fit_mode:
             self.apply_fit(number)
@@ -280,10 +280,10 @@ class PdfView(QGraphicsView):
         item = self.items_by_page[self.current_page if number is None else number]
         viewport = self.viewport()
         if self.fit_mode == "width":
-            scale = max(1, viewport.width() - 4) / (item.size.width() + 64)
+            scale = max(1, viewport.width() - 4) / item.size.width()
         else:
-            scale = min(max(1, viewport.width() - 64) / item.size.width(),
-                        max(1, viewport.height() - 48) / item.size.height())
+            scale = min(max(1, viewport.width() - 4) / item.size.width(),
+                        max(1, viewport.height() - 4) / item.size.height())
         # All page centers share one scene X even in mixed-size documents.
         # Preserve the reading position while scroll bars react to the transform.
         center = self.mapToScene(viewport.rect().center())
@@ -325,8 +325,7 @@ class PdfView(QGraphicsView):
         if not self.items_by_page or self.rebuilding or self.fitting:
             return
         y = self.mapToScene(self.viewport().rect().center()).y()
-        # The midpoint of the 24-point gutter separates adjacent pages.
-        number = max(0, bisect_right(self.items_by_page, y + 12, key=lambda item: item.pos().y()) - 1)
+        number = max(0, bisect_right(self.items_by_page, y, key=lambda item: item.pos().y()) - 1)
         if number != self.current_page:
             old_size = self.items_by_page[self.current_page].size.size()
             new_size = self.items_by_page[number].size.size()
@@ -359,7 +358,7 @@ class PdfView(QGraphicsView):
         elif self.fit_mode == "page":
             self.centerOn(item.mapToScene(item.size.center()))
         else:
-            delta = self.mapFromScene(item.pos()).y() - 24
+            delta = self.mapFromScene(item.pos()).y()
             self.verticalScrollBar().setValue(self.verticalScrollBar().value() + delta)
         self.current_page = page
         self.pageChanged.emit(page)
@@ -635,6 +634,12 @@ class PdfView(QGraphicsView):
         ctrl = event.modifiers() & Qt.KeyboardModifier.ControlModifier
         if ctrl and event.key() == Qt.Key.Key_C:
             self.copy_selection()
+            event.accept()
+        elif (event.key() in (Qt.Key.Key_Down, Qt.Key.Key_Up)
+              and event.modifiers() in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.KeypadModifier)):
+            number = self.current_page + (1 if event.key() == Qt.Key.Key_Down else -1)
+            if 0 <= number < len(self.items_by_page):
+                self.goto(number)
             event.accept()
         elif event.key() == Qt.Key.Key_Escape:
             self.dragging_text = False
