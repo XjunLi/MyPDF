@@ -162,7 +162,7 @@ def test_page_arrows_preserve_text_input_and_stop_at_document_ends(reader, qapp,
     assert reader.ai.input.textCursor().blockNumber() == 1 and view.current_page == 0
 
 
-def test_page_separator_stays_narrow_at_all_zooms_with_white_sides(reader, qapp):
+def test_page_separator_stays_narrow_at_all_zooms_with_gray_surround(reader, qapp):
     view = reader.view
     for zoom in (.75, 1.5, 3):
         view.set_zoom(zoom)
@@ -176,7 +176,11 @@ def test_page_separator_stays_narrow_at_all_zooms_with_white_sides(reader, qapp)
         rows = range(seam - round(10 * dpr), seam + round(4 * dpr))
         gray = [y for y in rows if screen.pixelColor(screen.width() // 2, y).name() == "#eef0f3"]
         assert 4 * dpr <= len(gray) <= 8 * dpr
-        assert screen.pixelColor(0, seam + round(3 * dpr)).name() == "#ffffff"
+        paper_y = seam + round(3 * dpr)
+        assert screen.pixelColor(screen.width() // 2, paper_y).name() == "#ffffff"
+        if view.mapFromScene(second.pos()).x() > 2:
+            assert screen.pixelColor(0, paper_y).name() == "#eef0f3"
+            assert screen.pixelColor(screen.width() - 1, paper_y).name() == "#eef0f3"
         gap = (second.y() - first.y() - first.size.height()) * view.transform().m11()
         assert abs(gap - 6) < .01 and first.y() == 0
 

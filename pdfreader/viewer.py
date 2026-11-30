@@ -81,7 +81,7 @@ class PdfView(QGraphicsView):
         self.document = document
         self.scene_obj = QGraphicsScene(self)
         self.setScene(self.scene_obj)
-        self.setBackgroundBrush(Qt.GlobalColor.white)
+        self.setBackgroundBrush(QColor("#eef0f3"))
         self.setFrameShape(QGraphicsView.Shape.NoFrame)
         self.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
         self.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
@@ -131,19 +131,6 @@ class PdfView(QGraphicsView):
         for number in marked:
             if number < len(self.items_by_page):
                 self.items_by_page[number].update()
-
-    def drawBackground(self, painter, rect):
-        super().drawBackground(painter, rect)
-        start = max(1, self.page_at_y(rect.top()))
-        for number in range(start, len(self.items_by_page)):
-            page = self.items_by_page[number]
-            top = page.y() - self.page_gap
-            if top > rect.bottom():
-                break
-            previous = self.items_by_page[number - 1]
-            left = min(previous.x(), page.x())
-            right = max(previous.x() + previous.size.width(), page.x() + page.size.width())
-            painter.fillRect(QRectF(left, top, right - left, self.page_gap), QColor("#eef0f3"))
 
     def refresh_annotations(self, numbers):
         self.renderer.invalidate_pages(numbers)
