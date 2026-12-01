@@ -489,7 +489,7 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
                 p = self.document.doc[page]
                 r = fitz.Rect(rect) * p.rotation_matrix
                 if dialog.tabs.currentIndex()==0:
-                    strokes = [[tuple(fitz.Point(r.x0 + x * r.width, r.y0 + y * r.height) * p.derotation_matrix) for x, y in s] for s in dialog.pad.normalized()]
+                    strokes = [[tuple(fitz.Point(r.x0 + x * r.width, r.y0 + y * r.height) * p.derotation_matrix) for x, y in s] for s in dialog.pad.normalized(r.width / r.height)]
                     self.mutate(lambda:self.document.add_ink(page,strokes,signature=True,color=dialog.rgb()))
                 elif dialog.tabs.currentIndex()==1:
                     self.mutate(lambda:self.document.add_typed_signature(page,rect,dialog.name.text().strip(),dialog.signature_font.currentData(),dialog.rgb()))
@@ -834,47 +834,25 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
             self.ocr_process.kill()
 
     def fill_form(self):
-        page = self.document.doc[self.view.current_page]
+        if not self.view.finish_inline_text():
+            return
+        try:
+            self.document.require_permission(form=True)
+        except PdfError as exc:
+            self.error(exc)
+            return
+        number = self.view.current_page
+        page = self.document.doc[number]
         widgets = list(page.widgets() or [])
         if not widgets:
             QMessageBox.information(self, "表单", "当前页没有交互表单字段。普通扫描表格可用「加文字」填写。")
             return
-        dialog = DisposableDialog(self)
-        dialog.setWindowTitle("填写当前页表单")
-        dialog.resize(460, 360)
-        layout = QVBoxLayout(dialog)
-        form = QFormLayout()
-        fields = []
-        for w in widgets:
-            if w.field_flags & 1 or w.field_type in (fitz.PDF_WIDGET_TYPE_SIGNATURE, fitz.PDF_WIDGET_TYPE_BUTTON, fitz.PDF_WIDGET_TYPE_RADIOBUTTON):
-                continue
-            if w.field_type == fitz.PDF_WIDGET_TYPE_CHECKBOX:
-                control = QCheckBox()
-                control.setChecked(w.field_value not in ("Off", "", None))
-                fields.append((w.xref, control, w.on_state()))
-            elif w.field_type in (fitz.PDF_WIDGET_TYPE_COMBOBOX, fitz.PDF_WIDGET_TYPE_LISTBOX):
-                control = QComboBox()
-                control.addItems(w.choice_values or [])
-                control.setCurrentText(str(w.field_value or ""))
-                fields.append((w.xref, control, None))
-            else:
-                control = QLineEdit(str(w.field_value or ""))
-                fields.append((w.xref, control, None))
-            form.addRow(w.field_label or w.field_name, control)
-        layout.addLayout(form)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
+        from .forms import FormDialog
+        dialog = FormDialog(widgets, self)
         if dialog.exec():
-            def fill():
-                with self.document.change("填写表单", annotation=True):
-                    for xref, control, on in fields:
-                        p = self.document.doc[self.view.current_page]
-                        w = p.load_widget(xref)
-                        w.field_value = (on if control.isChecked() else "Off") if isinstance(control, QCheckBox) else control.currentText() if isinstance(control, QComboBox) else control.text()
-                        w.update()
-            self.mutate(fill)
+            values = dialog.values()
+            if values:
+                self.mutate(lambda: self.document.update_widgets(number, values))
 
     def print_document(self):
         if not self.view.finish_inline_text():

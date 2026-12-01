@@ -75,6 +75,7 @@ def main():
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     os.environ["PYINSTALLER_CONFIG_DIR"] = str(ROOT/"work/pyinstaller-config")
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    run(sys.executable, ROOT / "scripts/build_icon.py")
     if not args.skip_tests:
         run(sys.executable,"-m","pytest","tests","-q","--basetemp=work/pytest","-o","cache_dir=work/pytest-cache","--junitxml=work/tests.xml")
     run(sys.executable,"main.py","--smoke-test","work/smoke-source",timeout=180)

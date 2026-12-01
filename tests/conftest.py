@@ -10,6 +10,11 @@ import pymupdf as fitz
 from pdfreader.engine import PdfDocument
 
 
+@pytest.fixture(autouse=True)
+def isolated_profile(tmp_path, monkeypatch):
+    monkeypatch.setenv("PDFREADER_DATA_DIR", str(tmp_path / "profile"))
+
+
 @pytest.fixture
 def pdf_path(tmp_path):
     path = tmp_path / "source.pdf"

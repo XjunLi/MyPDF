@@ -1,4 +1,5 @@
 import pymupdf as fitz
+import pytest
 from PySide6.QtCore import QPoint, QTimer, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QDialog, QToolButton
@@ -17,6 +18,37 @@ def reader(qapp, pdf_path, tmp_path, monkeypatch):
     window.view.goto(0)
     qapp.processEvents()
     return window
+
+
+@pytest.mark.parametrize('rotation', [0, 90, 180, 270])
+def test_handwritten_signature_keeps_proportions_in_rotated_page(qapp, pdf_path, tmp_path, monkeypatch, rotation):
+    window = reader(qapp, pdf_path, tmp_path, monkeypatch)
+    try:
+        window.document.doc[0].set_rotation(rotation)
+        window.after_change()
+        def signing(dialog):
+            dialog.pad.strokes = [[(20, 30), (220, 30), (220, 50), (20, 50)]]
+            dialog.accept()
+            return dialog.result()
+        monkeypatch.setattr(SignatureDialog, 'exec', signing)
+        page = window.document.doc[0]
+        rectangle = fitz.Rect(50, 100, 230, 160)
+        window.region_chosen('signature', 0, tuple(rectangle * page.derotation_matrix))
+        page = window.document.doc[0]
+        annotation = next(page.annots())
+        points = [fitz.Point(point) * page.rotation_matrix for point in annotation.vertices[0]]
+        width = max(p.x for p in points) - min(p.x for p in points)
+        height = max(p.y for p in points) - min(p.y for p in points)
+        assert width / height == pytest.approx(10)
+        assert all(rectangle.x0 - .01 <= point.x <= rectangle.x1 + .01
+                   and rectangle.y0 - .01 <= point.y <= rectangle.y1 + .01 for point in points)
+        assert (min(p.y for p in points) + max(p.y for p in points)) / 2 == pytest.approx(130)
+        window.undo()
+        assert not window.document.annotations()
+    finally:
+        for session in window.sessions:
+            session.document.saved_state = session.document.state
+        window.close()
 
 
 def test_highlight_is_available_only_for_text_selection(qapp, pdf_path, tmp_path, monkeypatch):

@@ -220,15 +220,19 @@ class SignaturePad(QWidget):
     def mouseReleaseEvent(self, event):
         self.active = False
 
-    def normalized(self):
+    def normalized(self, aspect_ratio=1.0):
         valid = [s for s in self.strokes if len(s) > 1]
         if not valid:
             return []
         points = [p for stroke in valid for p in stroke]
         x0, y0 = min(p[0] for p in points), min(p[1] for p in points)
-        width = max(p[0] for p in points) - x0 or 1
-        height = max(p[1] for p in points) - y0 or 1
-        return [[((x - x0) / width, (y - y0) / height) for x, y in s] for s in valid]
+        width = max(p[0] for p in points) - x0
+        height = max(p[1] for p in points) - y0
+        scale = min(aspect_ratio / max(width, .001), 1 / max(height, .001))
+        offset_x = (1 - width * scale / aspect_ratio) / 2
+        offset_y = (1 - height * scale) / 2
+        return [[(offset_x + (x - x0) * scale / aspect_ratio,
+                  offset_y + (y - y0) * scale) for x, y in stroke] for stroke in valid]
 
 
 class SignatureDialog(DisposableDialog):

@@ -315,9 +315,6 @@ def reflow_replacement(page,region,text,size=None,color=None,styles=None,bounds_
             glyphs.extend(changed); lines.append(replace(line,glyphs=changed))
         region=replace(region,glyphs=glyphs,lines=lines)
     bounds=fitz.Rect(bounds_override) if bounds_override is not None else editing_bounds(page,original)
-    # Orthogonal vertical text retains the established replacement path.
-    if any(abs(line.direction[1])>.01 for line in region.lines):
-        return replacement_plan(page,region,text,resolver=resolver)
     mapped=mapped_glyphs(region,text)
     if styles is not None:
         if len(styles)!=len(text): raise TextEditError("文字样式数量与内容不符。")
@@ -328,6 +325,10 @@ def reflow_replacement(page,region,text,size=None,color=None,styles=None,bounds_
             newstyle=replace(old.style,font=style["font"],size=style["size"],color=style["color"])
             keep=old.style.font==newstyle.font and abs(old.style.size-newstyle.size)<.01
             mapped[index]=replace(old,style=newstyle,advance=old.advance if keep else 0)
+    # Rotated text uses its native baselines too, including the editor's chosen
+    # font / size / colour. Apply those styles before taking this path.
+    if any(abs(line.direction[0]-1)>.01 or abs(line.direction[1])>.01 for line in region.lines):
+        return replacement_plan(page,region,text,mapped_override=mapped,resolver=resolver)
     fonts={}
     for char,glyph in zip(text,mapped):
         if glyph and char!="\n":

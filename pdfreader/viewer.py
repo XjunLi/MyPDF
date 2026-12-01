@@ -558,8 +558,9 @@ class PdfView(QGraphicsView):
         elif self.mode=="signature" and (not selection or fitz.Rect(selection[1]).width<6):
             p=self.document.doc[number]
             display=point*p.rotation_matrix
-            display.x=max(0,min(display.x,p.rect.width-180)); display.y=max(0,min(display.y,p.rect.height-60))
-            self.regionChosen.emit(self.mode,number,tuple(fitz.Rect(display.x,display.y,display.x+180,display.y+60)*p.derotation_matrix))
+            width,height=min(180,p.rect.width),min(60,p.rect.height)
+            display.x=max(0,min(display.x,p.rect.width-width)); display.y=max(0,min(display.y,p.rect.height-height))
+            self.regionChosen.emit(self.mode,number,tuple(fitz.Rect(display.x,display.y,display.x+width,display.y+height)*p.derotation_matrix))
         elif self.mode == "edit" and selection and fitz.Rect(selection[1]).width < 6:
             self.editRequested.emit(number, tuple(point))
         elif selection and fitz.Rect(selection[1]).width > 2 and fitz.Rect(selection[1]).height > 2:

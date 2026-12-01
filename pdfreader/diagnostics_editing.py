@@ -153,3 +153,63 @@ def exercise_editing(window,root,output):
     assert window.view.inline_editor is None
     output["checks"].append("compact_dual_panels_dpi_thumbnails_and_edit_controls")
     assert window.close_document()
+    exercise_form(window, root, output)
+
+
+def exercise_form(window, root, output):
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QDialogButtonBox
+    from .forms import FormDialog
+    path = root / "form-fixture.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page()
+        for index in range(20):
+            field = fitz.Widget()
+            field.field_name = f"Field {index}"
+            field.field_type = fitz.PDF_WIDGET_TYPE_TEXT
+            field.rect = fitz.Rect(40, 40 + index * 30, 300, 65 + index * 30)
+            field.field_value = "Keep"
+            if index == 0:
+                field.field_name = "Color"
+                field.field_type = fitz.PDF_WIDGET_TYPE_COMBOBOX
+                field.choice_values = [("red", "Rose"), ("blue", "Sky")]
+                field.field_value = "blue"
+            elif index == 1:
+                field.field_name = "Notes"
+                field.field_flags = fitz.PDF_TX_FIELD_IS_MULTILINE
+                field.field_value = "First\nSecond"
+            page.add_widget(field)
+        doc.save(path)
+    window.open_file(path)
+    problems = []
+    def edit_fields():
+        dialog = QApplication.activeModalWidget()
+        try:
+            assert isinstance(dialog, FormDialog)
+            fields = {control.accessibleName(): control for control in dialog.fields.values()}
+            assert fields["Color"].currentText() == "Sky"
+            assert fields["Notes"].toPlainText() == "First\nSecond"
+            assert dialog.scroll.verticalScrollBar().maximum() > 0
+            fields["Color"].setCurrentIndex(0)
+            fields["Notes"].setPlainText("Two\nlines")
+            dialog.grab().save(str(root / "form-fields.png"))
+            QTest.mouseClick(dialog.buttons.button(QDialogButtonBox.StandardButton.Save), Qt.MouseButton.LeftButton)
+        except Exception as exc:
+            problems.append(repr(exc))
+            if dialog:
+                dialog.reject()
+    QTimer.singleShot(40, edit_fields)
+    window.fill_form()
+    assert not problems, problems
+    assert len(window.document.undo_stack) == 1
+    window.undo()
+    assert next(window.document.doc[0].widgets()).field_value == "blue"
+    window.redo()
+    target = root / "form-result.pdf"
+    window.document.save(target)
+    with fitz.open(target) as doc:
+        values = {field.field_name: field.field_value for field in doc[0].widgets()}
+        assert values["Color"] == "red" and values["Notes"] == "Two\nlines"
+        assert values["Field 19"] == "Keep"
+    output["checks"].append("form_dialog_export_values_multiline_scroll_undo_and_reopen")
+    assert window.close_document()

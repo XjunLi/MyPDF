@@ -184,14 +184,14 @@ class PdfDocument:
         self.changed_annotation_pages = entry.annotation_pages
         self.revision += 1
 
-    def require_permission(self, annotation=False):
-        flag = fitz.PDF_PERM_ANNOTATE if annotation else fitz.PDF_PERM_MODIFY
+    def require_permission(self, annotation=False, form=False):
+        flag = (fitz.PDF_PERM_FORM | fitz.PDF_PERM_ANNOTATE) if form else fitz.PDF_PERM_ANNOTATE if annotation else fitz.PDF_PERM_MODIFY
         if not (self.doc.permissions & flag):
             raise PdfError("此 PDF 的权限限制了这项操作，请使用有编辑权限的副本。")
 
     @contextmanager
-    def change(self, label, annotation=False, annotation_pages=None):
-        self.require_permission(annotation)
+    def change(self, label, annotation=False, annotation_pages=None, form=False):
+        self.require_permission(annotation, form)
         pages = None if annotation_pages is None else frozenset(annotation_pages)
         before = self._history_entry(label, pages)
         try:
@@ -593,11 +593,25 @@ class PdfDocument:
                     p.set_rotation(rotation)
 
     def update_widget(self, page, xref, value):
-        with self.change("填写表单", annotation=True):
-            p = self.doc[page]
+        self.update_widgets(page, {xref: value})
+
+    def update_widgets(self, page, values):
+        self.require_permission(form=True)
+        changes = {}
+        p = self.doc[page]
+        for xref, value in values.items():
             widget = p.load_widget(xref)
-            widget.field_value = value
-            widget.update()
+            if widget.field_flags & fitz.PDF_FIELD_IS_READ_ONLY:
+                raise PdfError("此表单字段为只读，无法修改。")
+            if widget.field_value != value:
+                changes[xref] = value
+        if not changes:
+            return
+        with self.change("填写表单", form=True):
+            for xref, value in changes.items():
+                widget = p.load_widget(xref)
+                widget.field_value = value
+                widget.update()
 
     def close(self):
         if self.doc is not None:

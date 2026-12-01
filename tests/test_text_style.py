@@ -26,6 +26,31 @@ def spans(page):
     return [s for b in page.get_text("dict")["blocks"] for l in b.get("lines", []) for s in l["spans"]]
 
 
+@pytest.mark.parametrize('rotation', [90, 180, 270])
+def test_rotated_text_honors_editor_font_size_and_color(tmp_path, rotation):
+    doc = PdfDocument()
+    doc.new()
+    try:
+        page = doc.doc[0]
+        page.insert_text((250, 250), 'Side text', fontsize=16, color=(1, 0, 0), rotate=rotation)
+        region = doc.text_region(0, page.get_text('blocks')[0][:4])
+        text = 'Side note'
+        styles = [{'font': 'Times-Roman', 'size': 10, 'color': 0x008877} for _ in text]
+        doc.edit_text_box(0, region, text, styles=styles)
+        target = tmp_path / 'rotated-edit.pdf'
+        doc.save(target)
+        with fitz.open(target) as saved:
+            span = spans(saved[0])[0]
+            assert span['text'] == text
+            assert span['size'] == pytest.approx(10)
+            assert span['font'] == 'Times-Roman'
+            assert span['color'] == 0x008877
+        doc.undo()
+        assert spans(doc.doc[0])[0]['size'] == pytest.approx(16)
+    finally:
+        doc.close()
+
+
 @pytest.mark.parametrize("rotation", [0, 90, 180, 270])
 def test_edit_preserves_mixed_fonts_sizes_colors_and_baselines(tmp_path, rotation):
     doc = styled_document(tmp_path, rotation)
