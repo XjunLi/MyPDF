@@ -42,6 +42,161 @@ def click_widget(widget, pos=None):
     QTest.mouseClick(widget, Qt.MouseButton.LeftButton, pos=pos or widget.rect().center())
 
 
+def test_cloud_read_does_not_block_view_and_can_be_cancelled(reader, pdf_path, tmp_path, monkeypatch, qt_wait):
+    from threading import Event, get_ident
+    from pdfreader import opening
+    loaded = opening.read_pdf
+    waiting = Event()
+    finished = Event()
+    slow = another_pdf(pdf_path, tmp_path, "cloud.pdf")
+    local = another_pdf(pdf_path, tmp_path, "local.pdf")
+    main_thread = get_ident()
+    calls = []
+
+    def delayed(path, cancelled):
+        assert main_thread != get_ident()
+        calls.append(path)
+        if path == slow:
+            waiting.set()
+            assert cancelled.wait(5)
+            finished.set()
+        return loaded(path, cancelled)
+
+    monkeypatch.setattr(opening, "read_pdf", delayed)
+    reader.open_files([slow, slow, local, local])
+    qt_wait(lambda: waiting.is_set() and reader.open_queue.isVisible())
+    reader.navigate_page(1)
+    assert reader.view.current_page == 1
+    click_widget(reader.open_queue)
+    qt_wait(lambda: finished.is_set() and reader.open_queue.current is None)
+    assert [s.document.path for s in reader.sessions] == [pdf_path, local]
+    assert calls == [slow, local]
+    reader.open_files([pdf_path])
+    qt_wait(lambda: reader.open_queue.current is None)
+    assert reader.document.path == pdf_path and calls == [slow, local]
+
+
+def test_file_changed_between_read_and_display_preserves_old_tab(reader, pdf_path, tmp_path, monkeypatch, qt_wait):
+    from pdfreader import opening
+    loaded = opening.read_pdf
+    path = another_pdf(pdf_path, tmp_path)
+    errors = []
+
+    def changed(path, cancelled):
+        result = loaded(path, cancelled)
+        path.write_bytes(result.data + b"\n% revised\n")
+        return result
+
+    monkeypatch.setattr(opening, "read_pdf", changed)
+    monkeypatch.setattr(reader, "error", lambda exc: errors.append(str(exc)))
+    reader.open_files([path])
+    qt_wait(lambda: reader.open_queue.current is None)
+    assert errors and "发生变化" in errors[0] and reader.document.path == pdf_path
+    assert reader.open_file(path)
+
+
+def test_failed_first_layout_releases_tab_and_file_lock(reader, pdf_path, tmp_path, monkeypatch):
+    from pdfreader.viewer import PdfView
+    path = another_pdf(pdf_path, tmp_path)
+    active = reader.active_session
+    reader.ai.input.setPlainText("draft")
+    errors = []
+    monkeypatch.setattr(reader, "error", lambda exc: errors.append(str(exc)))
+    with monkeypatch.context() as m:
+        def broken(*args):
+            raise ValueError("bad page")
+        m.setattr(PdfView, "rebuild", broken)
+        assert not reader.open_file(path)
+    assert errors == ["bad page"]
+    assert reader.sessions == [active] and reader.active_session == active
+    assert reader.document_tabs.count() == 1 and reader.ai.input.toPlainText() == "draft"
+    assert reader.open_file(path)
+
+
+def test_position_round_trip_and_private_reset(reader, pdf_path, qapp):
+    reader.view.set_zoom(2.1)
+    reader.view.goto(1)
+    qapp.processEvents()
+    assert reader.close_document()
+    values = reader.settings.values["reading_positions"]
+    assert len(values) == 1 and pdf_path.name not in repr(values)
+    assert reader.open_file(pdf_path)
+    assert reader.view.current_page == 1 and reader.view.zoom == pytest.approx(2.1)
+    reader.remember_action.trigger()
+    assert reader.close_document() and reader.settings.values["reading_positions"] == {}
+    assert reader.open_file(pdf_path) and reader.view.current_page == 0
+
+
+def test_repeated_tabs_release_hidden_buttons_and_views(reader, pdf_path, tmp_path, qapp):
+    from PySide6.QtCore import QCoreApplication, QEvent
+    from PySide6.QtWidgets import QAbstractButton
+    from pdfreader.viewer import PdfView
+    path = another_pdf(pdf_path, tmp_path)
+    tabs = reader.document_tabs
+    count = len(tabs.findChildren(QAbstractButton))
+    views = len(reader.stack.findChildren(PdfView))
+    for _ in range(8):
+        assert reader.open_file(path)
+        qapp.processEvents()
+        QTest.mouseClick(tabs, Qt.MouseButton.MiddleButton, pos=tabs.tabRect(1).center())
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        assert reader.document.path == pdf_path and tabs.count() == 1
+        assert len(tabs.findChildren(QAbstractButton)) == count
+        assert len(reader.stack.findChildren(PdfView)) == views
+
+
+def test_long_annotations_only_index_on_request(reader, qt_wait, monkeypatch):
+    document = reader.document
+    for _ in range(100):
+        document.doc.new_page()
+    document.doc[78].add_text_annot((20, 60), "annotation in chapter 3")
+    calls = []
+    original = document.annotations
+    def track(page=None):
+        calls.append(page)
+        return original(page)
+    monkeypatch.setattr(document, "annotations", track)
+    reader.after_change()
+    assert not calls
+    reader.view.ensure_annotations(78)
+    entry = reader.view.annotations_by_page[78][0]
+    reader.focus_annotation(78, entry["xref"])
+    assert "annotation in chapter 3" in reader.comment_list.currentItem().text()
+    reader.toggle_panel(None)
+    assert not reader.annotation_timer.isActive()
+    reader.show_panel("comment")
+    qt_wait(lambda: reader.view.annotation_cursor == document.count)
+    assert sorted(calls) == list(range(document.count)) and reader.comment_list.count() == 1
+
+
+def test_selection_bar_and_search_page_shortcuts(reader, qt_wait):
+    view = reader.view
+    bar = view.selection_actions
+    qt_wait(lambda: not view.resize_timer.isActive())
+    point = lambda x: view.mapFromScene(view.items_by_page[0].mapToScene(QPointF(x, 54)))
+    QTest.mousePress(view.viewport(), Qt.MouseButton.LeftButton, pos=point(40))
+    QTest.mouseMove(view.viewport(), point(88))
+    QTest.mouseRelease(view.viewport(), Qt.MouseButton.LeftButton, pos=point(88))
+    assert view.selected_text and bar.delay.isActive()
+    qt_wait(bar.isVisible)
+    assert view.viewport().rect().contains(bar.geometry())
+    assert view.selected_text.strip()
+    click_widget(bar.ask)
+    assert reader.ai.isVisible() and reader.ai.job is None and not bar.isVisible()
+    assert reader.ai.prompt_buttons[0].text() == "解释选段"
+    reader.show_search()
+    assert reader.search_input.text() == view.selected_text.strip()
+    reader.search()
+    assert view.active_search_result == reader.search_results[0]
+    reader.hide_search()
+    assert view.active_search_result is None
+    QTest.keyClick(view, Qt.Key.Key_G, Qt.KeyboardModifier.ControlModifier)
+    assert reader.page_spin.hasFocus()
+    QTest.keyClicks(reader.page_spin, "2")
+    QTest.keyClick(reader.page_spin, Qt.Key.Key_Return)
+    assert view.current_page == 1 and view.hasFocus()
+
+
 def test_dual_panel_thumbnails_resize_and_follow_keyboard(reader, qt_wait):
     reader.resize(1380, 760)
     reader.document.doc[1].set_rotation(90)
@@ -374,7 +529,7 @@ def test_reopen_after_external_rename_follows_original_draft(reader, pdf_path, t
         assert next(page.annots()).info["content"] == "draft before rename"
 
 
-def test_invalid_inline_draft_never_opens_a_ghost_tab_or_crosses_history(reader, pdf_path, tmp_path, monkeypatch):
+def test_invalid_inline_draft_never_opens_a_ghost_tab_or_crosses_history(reader, pdf_path, tmp_path, monkeypatch, qt_wait):
     from pdfreader.chat_store import document_key
     second = another_pdf(pdf_path, tmp_path)
     first = reader.active_session
@@ -386,6 +541,7 @@ def test_invalid_inline_draft_never_opens_a_ghost_tab_or_crosses_history(reader,
         assert not reader.open_file(second)
         reader.new_document()
         reader.open_ai_history(second, {"input": "belongs to second", "document_key": document_key(second)})
+        qt_wait(lambda: reader.open_queue.current is None)
         assert reader.sessions == [first] and reader.document_tabs.count() == 1
         assert reader.view.inline_editor is editor and reader.ai.input.toPlainText() == "belongs to first"
         assert reader.document.path == pdf_path
@@ -512,7 +668,7 @@ def test_failed_or_cancelled_open_keeps_current_document(reader, tmp_path, monke
 
 
 @pytest.mark.parametrize("way", ["file_dialog", "view_drop", "window_drop"])
-def test_open_multiple_files_and_deduplicate(reader, pdf_path, tmp_path, monkeypatch, way):
+def test_open_multiple_files_and_deduplicate(reader, pdf_path, tmp_path, monkeypatch, way, qt_wait):
     paths = [pdf_path, another_pdf(pdf_path, tmp_path), another_pdf(pdf_path, tmp_path, "third.pdf")]
     if way == "file_dialog":
         monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *a, **k: ([str(p) for p in paths], "PDF"))
@@ -523,6 +679,7 @@ def test_open_multiple_files_and_deduplicate(reader, pdf_path, tmp_path, monkeyp
         event = QDropEvent(QPointF(100, 100), Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
         (reader.view if way == "view_drop" else reader).dropEvent(event)
         assert event.isAccepted()
+    qt_wait(lambda: reader.open_queue.current is None)
     assert len(reader.sessions) == 3
     assert reader.document.path == paths[-1]
 

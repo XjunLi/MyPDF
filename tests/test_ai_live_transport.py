@@ -256,3 +256,17 @@ def test_cancel_during_request_serialization_does_not_connect(qapp, monkeypatch)
     release.set()
     wait_until(qapp, lambda: not job.thread.is_alive())
     opener.assert_not_called()
+
+
+def test_cancel_attachment_during_local_copy(qapp):
+    from pathlib import Path
+    from pdfreader.ai_preparation import AttachmentJob
+    job = AttachmentJob(b"x" * (6 * 1024 * 1024), {})
+    job.start()
+    path = Path(job.directory.path())
+    job.write_chunk()
+    assert 0 < job.offset < len(job.snapshot)
+    assert job.process.processId() == 0
+    job.cancel()
+    assert job.snapshot is None and job.writer is None and not job.write_timer.isActive()
+    assert not path.exists()

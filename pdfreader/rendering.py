@@ -62,33 +62,63 @@ class PageRenderer:
         visible = ((fitz.Rect(exposed) & display.rect) * matrix).irect & bounds
         if visible.is_empty:
             return
-        for y in range(math.floor(visible.y0 / TILE_PIXELS), math.ceil(visible.y1 / TILE_PIXELS)):
-            for x in range(math.floor(visible.x0 / TILE_PIXELS), math.ceil(visible.x1 / TILE_PIXELS)):
+        x0, x1 = visible.x0 // TILE_PIXELS, math.ceil(visible.x1 / TILE_PIXELS)
+        y0, y1 = visible.y0 // TILE_PIXELS, math.ceil(visible.y1 / TILE_PIXELS)
+        pending = {}
+        for y in range(y0, y1):
+            for x in range(x0, x1):
                 core = fitz.IRect(x * TILE_PIXELS, y * TILE_PIXELS, (x + 1) * TILE_PIXELS, (y + 1) * TILE_PIXELS) & bounds
                 key = (number, scale, phase, x, y)
-                if key not in self.tiles:
-                    # Two physical pixels of bleed avoid antialias seams at edges.
-                    clip = fitz.Rect(core.x0 - 2, core.y0 - 2, core.x1 + 2, core.y1 + 2) * inverse
-                    pix = display.get_pixmap(matrix=matrix, clip=clip, colorspace=fitz.csRGB, alpha=False)
-                    image = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888).copy()
-                    self.tiles[key] = (image, pix.x, pix.y)
+                if key in self.tiles:
+                    self.tiles.move_to_end(key)
+                    image, left, top = self.tiles[key]
+                    yield image, qt_rect(fitz.Rect(core) * inverse), QRectF(core.x0 - left, core.y0 - top, core.width, core.height)
+                else:
+                    pending[(x, y)] = core
+        # One bounded raster pass per contiguous group avoids decoding the same
+        # image for every tile. Keep two pixels of bleed on each cached tile.
+        while pending:
+            x, y = next(iter(pending))
+            width = 1
+            while width < 8 and (x + width, y) in pending:
+                width += 1
+            height = 1
+            while (height + 1) * width <= 16 and all((x + dx, y + height) in pending for dx in range(width)):
+                height += 1
+            first, last = pending[(x, y)], pending[(x + width - 1, y + height - 1)]
+            clip = fitz.Rect(first.x0 - 2, first.y0 - 2, last.x1 + 2, last.y1 + 2) * inverse
+            pix = display.get_pixmap(matrix=matrix, clip=clip, colorspace=fitz.csRGB, alpha=False)
+            raster = QImage(pix.samples_mv, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888)
+            for row in range(y, y + height):
+                for col in range(x, x + width):
+                    core = pending.pop((col, row))
+                    border = fitz.IRect(core.x0 - 2, core.y0 - 2, core.x1 + 2, core.y1 + 2) & pix.irect
+                    image = raster.copy(border.x0 - pix.x, border.y0 - pix.y, border.width, border.height)
+                    self.tiles[(number, scale, phase, col, row)] = (image, border.x0, border.y0)
                     self.bytes += image.sizeInBytes()
                     while self.bytes > self.budget and len(self.tiles) > 1:
                         _, old = self.tiles.popitem(last=False)
                         self.bytes -= old[0].sizeInBytes()
-                self.tiles.move_to_end(key)
-                image, left, top = self.tiles[key]
-                yield image, qt_rect(fitz.Rect(core) * inverse), QRectF(core.x0 - left, core.y0 - top, core.width, core.height)
+                    yield image, qt_rect(fitz.Rect(core) * inverse), QRectF(core.x0 - border.x0, core.y0 - border.y0, core.width, core.height)
+            del raster, pix
 
-    def paint(self, painter, number, exposed):
+    def paint(self, painter, number, exposed, *, preview=False):
         transform = painter.deviceTransform()
         scale = math.hypot(transform.m11(), transform.m12())
         if not math.isfinite(scale) or scale <= 0:
             return
         phase = (transform.dx() % 1, transform.dy() % 1)
+        display = self.display_list(number)
+        if preview:
+            for page, cached_scale, cached_phase, _, _ in reversed(self.tiles):
+                if page == number and 0.7 <= scale / cached_scale <= 1.5:
+                    scale, phase = cached_scale, cached_phase
+                    break
         painter.save()
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
-        painter.setClipRect(qt_rect(self.document.doc[number].rect))
-        for image, target, source in self.visible_tiles(number, exposed, scale, phase):
-            painter.drawImage(target, image, source)
-        painter.restore()
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, preview)
+        try:
+            painter.setClipRect(qt_rect(display.rect))
+            for image, target, source in self.visible_tiles(number, exposed, scale, phase):
+                painter.drawImage(target, image, source)
+        finally:
+            painter.restore()

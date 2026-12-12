@@ -206,6 +206,150 @@ def test_streaming_preserves_history_scroll_position(reader, qapp):
     assert bar.value() == 50
 
 
+def test_quick_prompts_only_draft_in_the_explicit_scope(reader, qapp):
+    ai = reader.ai
+    assert ai.prompts.isVisible()
+    assert [b.text() for b in ai.prompt_buttons] == ["讲解本页", "梳理全文"]
+    ai.set_attachment(2)
+    reader.selection_changed("Do not attach to an image-only question")
+    assert [b.text() for b in ai.prompt_buttons] == ["讲解本页", "拆解公式"]
+    QTest.mouseClick(ai.prompt_buttons[1], Qt.MouseButton.LeftButton)
+    qapp.processEvents()
+    draft = ai.input.toPlainText()
+    assert "公式" in draft and ai.attachment_kind == 2
+    assert not ai.job and not ai.preparation and not ai.entries
+    assert not ai.prompts.isVisible()
+    reader.view.goto(1)
+    ai.prompt_buttons[0].click()
+    assert ai.input.toPlainText() == draft
+    ai.input.clear()
+    ai.set_attachment(0)
+    reader.selection_changed("selected excerpt")
+    assert not ai.prompts.isVisible()
+    ai.set_attachment(1)
+    assert [b.text() for b in ai.prompt_buttons] == ["解释选段", "翻译选段"]
+    QTest.mouseClick(ai.prompt_buttons[0], Qt.MouseButton.LeftButton)
+    assert "选段" in ai.input.toPlainText() and ai.attachment_kind == 1
+    assert not ai.job and not ai.entries and not ai.messages
+    ai.send()
+    assert "selected excerpt" in ai.job.messages[-1]["content"]
+    assert all(isinstance(m["content"], str) for m in ai.job.messages)
+
+
+def test_answer_page_references_stay_local_and_ignore_code_or_bad_pages(reader, qapp):
+    ai = reader.ai
+    ai.input.setPlainText("Explain the figure")
+    ai.send()
+    answer = ("See **第 2 页** and p. 1. 第 100 页. `第1页` "
+              "[page 2](https://example.org/) [forged](attachment:0) [spoof](pdfpage:1)\n\n"
+              "```\n第2页\n```")
+    ai.job.finished.emit(answer)
+    qapp.processEvents()
+    doc = ai.chat.document()
+    assert doc.find("第 2 页").charFormat().anchorHref() == "pdfpage:2"
+    assert doc.find("p. 1").charFormat().anchorHref() == "pdfpage:1"
+    for text in ("第 100 页", "第1页", "第2页", "forged", "spoof"):
+        assert not doc.find(text).charFormat().anchorHref()
+    assert doc.find("page 2").charFormat().anchorHref().startswith("https://")
+    jumps = []
+    ai.pageRequested.connect(jumps.append)
+    for value in ("pdfpage:0", "pdfpage:3", "pdfpage:-1", "pdfpage://host/2",
+                  "pdfpage:2?redirect=1", "pdfpage:9999999999999999"):
+        ai.link_clicked(QUrl(value))
+    assert not jumps and reader.view.current_page == 0
+    ai.chat.moveCursor(ai.chat.textCursor().MoveOperation.Start)
+    point = ai.chat.cursorRect(doc.find("第 2 页")).center()
+    point.setX(point.x() - 6)
+    QTest.mouseClick(ai.chat.viewport(), Qt.MouseButton.LeftButton, pos=point)
+    assert jumps == [1] and reader.view.current_page == 1
+    assert ai.entries[-1] == ("assistant", answer)
+    assert answer in ai.export_markdown()
+    ai.link_clicked(QUrl("answer:1"))
+    assert QApplication.clipboard().text() == answer
+    assert reader.close_document()
+    ai.link_clicked(QUrl("pdfpage:1"))
+    assert jumps == [1]
+
+
+def test_streaming_reuses_history_and_keeps_long_answer_readable(reader, qapp, monkeypatch):
+    ai = reader.ai
+    ai.set_attachment(0)
+    ai.input.setPlainText("Prior question")
+    ai.send()
+    ai.job.finished.emit("Prior answer\n\n" + "Earlier paragraph\n\n" * 70)
+    ai.input.setPlainText("New question")
+    ai.send()
+    bar = ai.chat.verticalScrollBar()
+    bar.setValue(50)
+    ai.chat.setTextCursor(ai.chat.document().find("Prior answer"))
+    position = bar.value()
+    original = ai.chat.setHtml
+    monkeypatch.setattr(ai.chat, "setHtml", lambda *_: pytest.fail("Stream rebuilt the entire chat"))
+    answer = ""
+    for n in range(35):
+        chunk = f"Part {n} **summary** ∇\n\n" + "Text paragraph.\n\n" * 60
+        ai.job.chunk.emit(chunk)
+        answer += chunk
+        ai.render_stream()
+    qapp.processEvents()
+    assert ai.chat.textCursor().selectedText() == "Prior answer"
+    assert bar.value() == position
+    plain = ai.chat.toPlainText()
+    assert plain.count("Prior question") == 1 and plain.count("Part 34") == 1
+    assert plain.count("Text paragraph.") == 35 * 60 and "正在思考" not in plain
+    assert ai.chat.document().find("summary").charFormat().fontWeight() >= 600
+    for chunk in ("\n```\n" + "z" * 10500, " tail\n```\n", "\nFinal text"):
+        ai.job.chunk.emit(chunk)
+        answer += chunk
+        ai.render_stream()
+    assert ai.chat.toPlainText().count("z" * 10500) == 1 and "Final text" in ai.chat.toPlainText()
+    monkeypatch.setattr(ai.chat, "setHtml", original)
+    ai.job.finished.emit(answer)
+    assert ai.chat.textCursor().selectedText() == "Prior answer"
+    assert bar.value() == position
+    assert ai.entries[-1] == ("assistant", answer)
+    assert ai.chat.toPlainText().count("Text paragraph.") == 35 * 60
+    assert ai.store.load(ai.conversation_id)["entries"][-1][1] == answer
+
+
+@pytest.mark.parametrize("draft", ["", "Another draft"])
+def test_failure_restores_question_unless_another_draft_exists(reader, draft):
+    ai = reader.ai
+    ai.set_attachment(0)
+    ai.input.setPlainText("First question")
+    ai.send()
+    ai.input.setPlainText(draft)
+    ai.job.failed.emit("HTTP 400")
+    assert ai.job is None and not history_for_request(ai.messages)
+    assert ai.input.toPlainText() == (draft or "First question")
+    assert ai.store.load(ai.conversation_id)["input"] == ai.input.toPlainText()
+
+
+def test_job_start_failure_recovers_input_and_allows_manual_retry(reader, monkeypatch):
+    ai = reader.ai
+    ai.set_attachment(0)
+    ai.input.setPlainText("Earlier question")
+    ai.send()
+    ai.job.finished.emit("Earlier answer")
+    ai.input.setPlainText("Try this again")
+
+    def broken_start(job):
+        raise RuntimeError("private-test-key")
+
+    with monkeypatch.context() as patch_job:
+        patch_job.setattr(FakeJob, "start", broken_start)
+        ai.send()
+    assert not ai.job and not ai.jobs and not ai.pending_user
+    assert ai.send_button.isVisible() and not ai.status_timer.isActive()
+    assert ai.input.toPlainText() == "Try this again" and not ai.input.isReadOnly()
+    assert "private-test-key" not in ai.chat.toPlainText()
+    saved = ai.store.load(ai.conversation_id)
+    assert not saved["pending"] and saved["input"] == "Try this again"
+    ai.send()
+    assert [m["content"] for m in ai.job.messages[1:]] == ["Earlier question", "Earlier answer", "Try this again"]
+    ai.job.finished.emit("Done")
+
+
 def test_partial_crash_restore_does_not_send_unfinished_turn(reader):
     ai = reader.ai
     ai.input.setPlainText("Interrupted question")
@@ -227,7 +371,7 @@ def test_history_budget_and_failed_turns():
     assert history_for_request(messages, max_characters=3) == []
 
 
-def test_global_history_opens_the_correct_pdf_and_keeps_current_draft(reader, pdf_path, tmp_path):
+def test_global_history_opens_the_correct_pdf_and_keeps_current_draft(reader, pdf_path, tmp_path, qt_wait):
     ai = reader.ai
     first = reader.active_session
     ai.input.setPlainText("First saved question")
@@ -249,10 +393,59 @@ def test_global_history_opens_the_correct_pdf_and_keeps_current_draft(reader, pd
         dialog.reject()
     QTimer.singleShot(0, choose_first)
     ai.show_history()
-    assert reader.active_session is first
+    qt_wait(lambda: reader.active_session is first)
     assert ai.input.toPlainText() == "First saved question"
     reader.activate_session(reader.sessions[1])
     assert ai.input.toPlainText() == "Second unsent draft"
+
+
+def test_queued_history_loads_latest_revision_and_saves_the_unsent_draft(reader, pdf_path, qt_wait):
+    ai = reader.ai
+    ai.input.setPlainText("Original")
+    assert ai.flush()
+    prior = ai.snapshot()
+    ai.new_chat()
+    current = ai.conversation_id
+    reader.open_ai_history(pdf_path, prior)
+    edited = dict(ai.store.load(prior["conversation_id"]), input="Updated while queued")
+    ai.store.save(ai.document_key, ai.document_name, edited)
+    ai.input.setPlainText("New unsent draft")
+    qt_wait(lambda: reader.open_queue.current is None)
+    assert ai.conversation_id == prior["conversation_id"]
+    assert ai.input.toPlainText() == "Updated while queued"
+    assert ai.store.load(current)["input"] == "New unsent draft"
+    assert len(ai.store.list(ai.document_key)) == 2
+
+
+@pytest.mark.parametrize("action", ["same", "deleted", "failure", "busy"])
+def test_queued_history_never_overwrites_live_work(reader, pdf_path, qt_wait, monkeypatch, action):
+    ai = reader.ai
+    ai.input.setPlainText("Old draft")
+    assert ai.flush()
+    prior = ai.snapshot()
+    if action != "same":
+        ai.new_chat()
+    current = ai.conversation_id
+    reader.open_ai_history(pdf_path, prior)
+    if action == "deleted":
+        ai.store.delete(prior["conversation_id"])
+    elif action == "busy":
+        ai.set_attachment(0)
+        ai.input.setPlainText("In progress")
+        ai.send()
+        job = ai.job
+    ai.input.setPlainText("Draft typed while waiting")
+    with monkeypatch.context() as patch_save:
+        if action == "failure":
+            patch_save.setattr(ai, "flush", lambda: False)
+        qt_wait(lambda: reader.open_queue.current is None)
+    assert ai.conversation_id == current
+    assert ai.input.toPlainText() == "Draft typed while waiting"
+    if action == "deleted":
+        assert not ai.store.load(prior["conversation_id"])
+    elif action == "busy":
+        assert ai.job is job and not job.cancelled
+        job.finished.emit("Complete")
 
 
 def test_cancelling_service_preset_preserves_existing_settings(reader, monkeypatch):

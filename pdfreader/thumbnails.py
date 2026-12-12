@@ -114,7 +114,9 @@ class ThumbnailView(QListView):
         self.reveal_timer.stop()
         self.pending.clear()
         self.document = document
-        self.pages.reset_pages(tuple(item.size.width() / max(1, item.size.height()) for item in items))
+        aspects = tuple(width / max(1, height) for width, height in items.sizes)
+        self.setUniformItemSizes(not aspects or aspects.count(aspects[0]) == len(aspects))
+        self.pages.reset_pages(aspects)
 
     def paper_size(self, row):
         width = max(1, self.viewport().width() - 32)

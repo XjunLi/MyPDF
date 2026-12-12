@@ -1,9 +1,11 @@
 """Document tabs and their independent reading / editing sessions."""
 from dataclasses import dataclass, field
 from pathlib import Path
+import hashlib
+import os
 import uuid
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QPointF, QSize, Qt
 from PySide6.QtWidgets import QFileDialog, QMessageBox, QInputDialog, QLineEdit, QTabBar
 
 from .engine import PdfDocument, PdfError, PasswordRequired
@@ -12,6 +14,7 @@ from .icons import icon_button
 from .chat_store import document_key
 from .pdf_files import FileConflict
 from .application import choose_output_file
+from .selection_actions import SelectionActions
 
 
 @dataclass(eq=False)
@@ -29,13 +32,74 @@ class DocumentSession:
     search_pending: bool = False
     ai_state: dict = field(default_factory=dict)
     center: object = None
+    ocr_checked_state: tuple[str, str] | None = None
 
     @property
     def name(self):
         return self.document.path.name if self.document.path else self.untitled_name
 
+    def position_key(self):
+        doc = self.document
+        if doc.path and doc._saved_digest and not doc.dirty:
+            return hashlib.sha256(os.fsencode(os.path.normcase(doc.path)) + doc._saved_digest).hexdigest()
+
 
 class DocumentTabs:
+    def toggle_positions(self, enabled):
+        self.settings.values["remember_position"] = enabled
+        if not enabled:
+            self.settings.values["reading_positions"] = {}
+        try:
+            self.settings.save()
+        except Exception as exc:
+            self.error(exc)
+
+    def remember_positions(self, sessions):
+        if not self.remember_action.isChecked():
+            return
+        positions = self.settings.values.get("reading_positions")
+        positions = dict(positions) if isinstance(positions, dict) else {}
+        for session in sessions:
+            key = session.position_key()
+            if not key or not session.view.items_by_page:
+                continue
+            view = session.view
+            center = session.center
+            if session is self.active_session or center is None:
+                center = view.mapToScene(view.viewport().rect().center())
+            page = view.page_at_y(center.y())
+            point = center - view.items_by_page[page].pos()
+            positions.pop(key, None)
+            positions[key] = [page, round(point.x(), 2), round(point.y(), 2), view.fit_mode, round(view.zoom, 5)]
+        if not positions:
+            return
+        self.settings.values["reading_positions"] = dict(list(positions.items())[-64:])
+        try:
+            self.settings.save()
+        except Exception as exc:
+            self.status_label.setText("未能记住阅读位置：" + str(exc))
+
+    def restore_position(self, session):
+        positions = self.settings.values.get("reading_positions")
+        if not self.remember_action.isChecked() or not isinstance(positions, dict):
+            return
+        saved = positions.get(session.position_key())
+        if not isinstance(saved, list) or len(saved) != 5:
+            return
+        page, x, y, fit, zoom = saved
+        view = session.view
+        if (type(page) is not int or not 0 <= page < session.document.count or fit not in ("width", "page", None)
+                or not all(type(v) in (int, float) and -1e8 < v < 1e8 for v in (x, y, zoom))):
+            return
+        if fit:
+            view.fit_mode = fit
+        else:
+            view.set_zoom(zoom)
+        view.goto(page)
+        if fit != "page":
+            item = view.items_by_page[page]
+            view.centerOn(item.pos() + QPointF(min(item.size.width(), max(0, x)), min(item.size.height(), max(0, y))))
+
     def connect_view(self, view):
         # Hidden views can emit page/zoom signals while Qt adjusts the layout.
         # Only the active view may update shared controls or edit a document.
@@ -135,6 +199,7 @@ class DocumentTabs:
         self.stack.setCurrentWidget(self.view if session else self.welcome)
         if session and not self.view.items_by_page:
             self.view.rebuild(False)
+            self.restore_position(session)
         elif session and session.center is not None:
             self.view.centerOn(session.center)
             self.view._page_at_center()
@@ -176,6 +241,7 @@ class DocumentTabs:
         session = DocumentSession(document, PdfView(document), f"未命名 {self.untitled_sequence}.pdf")
         self.sessions.append(session)
         self.connect_view(session.view)
+        session.view.selection_actions = SelectionActions(self, session.view)
         self.stack.addWidget(session.view)
         self.document_tabs.blockSignals(True)
         index = self.document_tabs.addTab(session.name)
@@ -188,7 +254,15 @@ class DocumentTabs:
         close_button.clicked.connect(lambda checked=False, key=session.key: self.close_tab_key(key))
         self.document_tabs.setTabButton(index, QTabBar.ButtonPosition.RightSide, close_button)
         self.document_tabs.blockSignals(False)
-        self.activate_session(session)
+        previous = self.active_session
+        try:
+            self.activate_session(session)
+        except Exception:
+            try:
+                self.activate_session(previous)
+            finally:
+                self.remove_session(index, session)
+            raise
         return session
 
     def session_for_path(self, path):
@@ -199,17 +273,21 @@ class DocumentTabs:
         self.open_files(paths)
 
     def open_files(self, paths):
-        for path in paths:
-            self.open_file(path)
+        self.open_queue.enqueue(paths)
 
-    def open_file(self, path):
-        existing = self.session_for_path(path)
+    def open_file(self, path, *, snapshot=None):
+        existing = next((s for s in self.sessions if s.document.path == Path(path)), None)
+        if existing is None and snapshot is not None:
+            existing = next((s for s in self.sessions if s.document._lease
+                             and s.document._lease.matches_snapshot(snapshot)), None)
+        elif existing is None:
+            existing = self.session_for_path(path)
         if existing:
             self.activate_session(existing)
             if self.active_session is not existing:
                 return False
             try:
-                if existing.document.follow_rename(path):
+                if existing.document.path != Path(path) and existing.document.follow_rename(path):
                     self.ai.rebind_document(existing.document.path, existing.name)
                     existing.ai_state = self.ai.snapshot()
                     self.update_state()
@@ -222,7 +300,10 @@ class DocumentTabs:
             password = ""
             while True:
                 try:
-                    document.open(path, password)
+                    if snapshot is None:
+                        document.open(path, password)
+                    else:
+                        document.open_snapshot(snapshot, password)
                     break
                 except PasswordRequired:
                     password, ok = QInputDialog.getText(self, "PDF 密码", f"{Path(path).name}\n输入打开密码：", QLineEdit.EchoMode.Password)
@@ -288,10 +369,15 @@ class DocumentTabs:
         if session is self.active_session:
             self.ai.conversation_id = session.ai_state.get("conversation_id")
             self.ai.revision = session.ai_state.get("revision", 0)
+        self.remember_positions([session])
         index = next(i for i in range(self.document_tabs.count()) if self.session_at(i) is session)
         if session is self.active_session:
             replacement = self.session_at(index - 1) if index else self.session_at(index + 1)
             self.activate_session(replacement)
+        self.remove_session(index, session)
+        return True
+
+    def remove_session(self, index, session):
         self.document_tabs.blockSignals(True)
         self.document_tabs.removeTab(index)
         self.document_tabs.blockSignals(False)
@@ -305,7 +391,6 @@ class DocumentTabs:
         session.document.close()
         self.refresh_tabs()
         self.update_state()
-        return True
 
     def save(self, save_as=False):
         return self.save_session(self.active_session, save_as) if self.active_session else False

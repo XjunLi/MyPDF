@@ -17,6 +17,10 @@ class AttachmentJob(QObject):
         self.snapshot, self.metadata = snapshot, metadata
         self.cancelled, self.done = False, False
         self.directory = None
+        self.writer = None
+        self.offset = 0
+        self.write_timer = QTimer(self, interval=1)
+        self.write_timer.timeout.connect(self.write_chunk)
         self.buffer = ""
         self.last_progress = None
         self.process = QProcess(self)
@@ -37,16 +41,31 @@ class AttachmentJob(QObject):
             if not self.directory.isValid():
                 raise OSError("无法创建本机附件临时目录。")
             path = Path(self.directory.path())
-            (path / "input.pdf").write_bytes(self.snapshot)
-            self.snapshot = None
             (path / "input.json").write_text(json.dumps(self.metadata, ensure_ascii=False), encoding="utf-8")
+            self.writer = (path / "input.pdf").open("wb")
+            self.timer.start()
+            self.write_timer.start()
+        except Exception as exc:
+            self.cleanup()
+            self.failed.emit(str(exc))
+
+    def write_chunk(self):
+        try:
+            data = memoryview(self.snapshot)
+            self.offset += self.writer.write(data[self.offset:self.offset + 2 * 1024 * 1024])
+            if self.offset < len(data):
+                return
+            self.write_timer.stop()
+            self.writer.close()
+            self.writer = None
+            self.snapshot = None
+            path = Path(self.directory.path())
             args = ["--attachment-worker", str(path)]
             if not getattr(sys, "frozen", False):
                 args.insert(0, str(resource_root() / "main.py"))
             self.process.setProgram(sys.executable)
             self.process.setArguments(args)
             self.process.start()
-            self.timer.start()
             self.poller.start()
         except Exception as exc:
             self.cleanup()
@@ -114,6 +133,13 @@ class AttachmentJob(QObject):
 
     def cleanup(self):
         self.done = True
+        self.write_timer.stop()
+        if self.writer is not None:
+            try:
+                self.writer.close()
+            except OSError:
+                pass
+            self.writer = None
         self.timer.stop()
         self.poller.stop()
         self.snapshot = None

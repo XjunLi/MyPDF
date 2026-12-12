@@ -5,11 +5,11 @@ Coordinates exposed here are unrotated PDF points, relative to the page crop.
 """
 from contextlib import contextmanager
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import BinaryIO
 import os
-import hashlib
 import math
 import tempfile
 import uuid
@@ -17,7 +17,7 @@ import uuid
 import pymupdf as fitz
 from .text_edit import capture_region, replacement_plan, write_replacement, TextEditError
 from .paths import canonical_document_path, same_document_path
-from .pdf_files import PdfError, OpenFileLease, file_digest, verified_file, write_pdf
+from .pdf_files import PdfError, OpenFileLease, file_digest, read_pdf, verified_file, write_pdf
 
 
 class PasswordRequired(PdfError):
@@ -69,19 +69,20 @@ class PdfDocument:
         return result
 
     def open(self, path, password=""):
-        path = Path(path).resolve()
-        with path.open("rb") as stream:
-            lease = OpenFileLease.acquire(path, os.fstat(stream.fileno()), self._lease)
-            try:
-                data = stream.read()
-                digest = hashlib.sha256(data).digest()
-                document = self._load(data, password)
-            except BaseException:
-                lease.release(self._lease)
-                raise
+        self.open_snapshot(read_pdf(path), password)
+
+    def open_snapshot(self, snapshot, password=""):
+        path = snapshot.path
+        lease = OpenFileLease.acquire(path, snapshot.stat, self._lease)
+        try:
+            snapshot.check_current()
+            document = self._load(snapshot.data, password)
+        except BaseException:
+            lease.release(self._lease)
+            raise
         if self.doc is not None:
             self.doc.close()
-        self._bind_file(lease, digest)
+        self._bind_file(lease, snapshot.digest)
         self.doc = document
         self.path = path
         self.password = password
@@ -146,10 +147,15 @@ class PdfDocument:
         self.changed_annotation_pages = None
 
     def _history_entry(self, label, pages):
+        source = self.doc.stream
+        if (pages is not None and not self.password and isinstance(source, bytes)
+                and 0 < len(source) <= self.HISTORY_BYTES and not self.doc.is_dirty
+                and not self.doc.metadata.get("encryption") and not self.doc.is_repaired):
+            return HistoryEntry(BytesIO(source), len(source), self.state, label, pages)
         # The OS removes a rolled-over temporary file when its handle closes.
         file = tempfile.SpooledTemporaryFile(max_size=self.HISTORY_BYTES, mode="w+b")
         try:
-            if len(self.doc.stream or b"") > self.HISTORY_BYTES:
+            if len(source or b"") > self.HISTORY_BYTES:
                 file.rollover()
             # PyMuPDF treats objects exposing .name as paths. Supply only the
             # stream methods so that it writes to our existing private handle.
@@ -196,19 +202,28 @@ class PdfDocument:
         before = self._history_entry(label, pages)
         try:
             yield
-        except Exception:
+        except Exception as edit_error:
             try:
                 self._restore(before)
-            finally:
-                before.file.close()
+            except Exception as restore_error:
+                before.annotation_pages = None
+                self._record_change(before)
+                raise PdfError(
+                    f"编辑失败（{edit_error}），恢复编辑前的内容也失败了（{restore_error}）。"
+                    "文档可能只修改了一部分，已标记为未保存。请先尝试撤销，或另存为副本检查。"
+                ) from restore_error
+            before.file.close()
             raise
+        self._record_change(before)
+
+    def _record_change(self, before):
+        self.changed_annotation_pages = before.annotation_pages
+        self.state = uuid.uuid4().hex
+        self.revision += 1
         for entry in self.redo_stack:
             entry.file.close()
         self.redo_stack.clear()
         self._remember(self.undo_stack, before)
-        self.changed_annotation_pages = pages
-        self.state = uuid.uuid4().hex
-        self.revision += 1
 
     def _step_history(self, source, destination):
         if not source:
@@ -576,9 +591,10 @@ class PdfDocument:
         finally:
             result.close()
 
-    def scan_candidates(self):
-        # Do not run OCR over pages that already have a useful text layer.
-        return [p.number for p in self.doc if len(p.get_text().strip()) < 4 and p.get_images()]
+    def scan_candidates(self, pages=None):
+        numbers = range(self.count) if pages is None else pages
+        return [number for number in numbers
+                if (page := self.doc[number]).get_images() and len(page.get_text().strip()) < 4]
 
     def apply_ocr(self, overlays):
         with self.change("OCR 文字层"):
@@ -587,7 +603,9 @@ class PdfDocument:
                 rotation = p.rotation
                 p.set_rotation(0)
                 try:
-                    with fitz.open(filename) as layer:
+                    # MuPDF may keep a grafted source alive past close(). Avoid
+                    # locking temporary OCR files until the reading tab closes.
+                    with fitz.open(stream=Path(filename).read_bytes(), filetype="pdf") as layer:
                         p.show_pdf_page(p.rect, layer, 0, overlay=True)
                 finally:
                     p.set_rotation(rotation)

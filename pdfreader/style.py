@@ -27,6 +27,14 @@ QToolButton:hover { background:#f0f2f5; }
 QToolButton:pressed { background:#e5eaf2; }
 QToolButton:checked { background:#eaf0fc; border-color:#dbe6fb; }
 QToolButton:disabled { color:#b8bdc5; }
+QToolButton#aiPrompt { background:#f1f5fb; border:1px solid #e5ebf5; border-radius:12px; color:#435c85; padding:4px 8px; font-size:12px; }
+QToolButton#aiPrompt:hover { background:#e6eefb; border-color:#cbdaf2; }
+QToolButton#openProgress { background:white; color:#355580; border:1px solid #cbdaf2; border-radius:10px; padding:7px 12px; }
+QToolButton#openProgress:hover { background:#eef4ff; }
+QFrame#selectionActions { background:#fff; border:1px solid #cbd5e3; border-radius:10px; }
+QFrame#selectionActions QToolButton { padding:3px; }
+QToolButton#askSelection { background:#edf3ff; color:#285fc6; }
+QToolButton#askSelection:hover { background:#dde9ff; }
 QToolButton::menu-indicator { image:none; }
 QToolButton#splitTool { padding:6px 20px 6px 6px; }
 QToolButton::menu-button { border:0; width:14px; }

@@ -1,11 +1,11 @@
 from collections import OrderedDict
-from bisect import bisect_right
+from weakref import WeakValueDictionary
 import math
 import pymupdf as fitz
-from PySide6.QtCore import Qt, QRectF, QPointF, QUrl, Signal, QTimer
+from PySide6.QtCore import Qt, QEvent, QRectF, QPointF, QUrl, Signal, QTimer
 from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPen, QTransform
 from PySide6.QtWidgets import QGraphicsView, QGraphicsScene, QGraphicsItem, QApplication, QMenu
-from .text_selection import TextPage, distance_to_rect
+from .text_selection import TextPage
 from .rendering import PageRenderer
 from .application import shortcut_text
 
@@ -16,12 +16,103 @@ def qrect(rect):
     return QRectF(rect.x0, rect.y0, rect.width, rect.height)
 
 
+def page_sizes(doc):
+    # Read inherited crop, rotation and UserUnit without loading page resources.
+    native = fitz.mupdf
+    pdf = native.pdf_document_from_fz_document(doc.this)
+    box, transform = native.FzRect(), native.FzMatrix()
+    for number in range(len(doc)):
+        try:
+            obj = native.pdf_lookup_page_obj(pdf, number)
+            native.pdf_page_obj_transform(obj, box, transform)
+            bounds = native.fz_transform_rect(box, transform)
+            width, height = bounds.x1 - bounds.x0, bounds.y1 - bounds.y0
+            if 0 < width < math.inf and 0 < height < math.inf:
+                yield width, height
+                continue
+        except (ValueError, RuntimeError):
+            pass
+        rect = doc[number].rect
+        yield rect.width, rect.height
+
+
+class PageLayout:
+    def __init__(self, view):
+        self.view = view
+        self.clear()
+
+    def clear(self):
+        self.sizes = []
+        self.tops = []
+        self.width = self.height = 0
+        self.items = WeakValueDictionary()
+        self.mounted = {}
+
+    def load(self, doc):
+        for width, height in page_sizes(doc):
+            self.sizes.append((width, height))
+            self.tops.append(self.height)
+            self.height += height
+            self.width = max(self.width, width)
+
+    def __len__(self):
+        return len(self.sizes)
+
+    def top(self, number):
+        return self.tops[number] + number * self.view.page_gap
+
+    def page_at(self, y):
+        lo, hi = 0, len(self.tops)
+        y += self.view.page_gap / 2
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if self.top(mid) > y:
+                hi = mid
+            else:
+                lo = mid + 1
+        return max(0, lo - 1)
+
+    def __getitem__(self, number):
+        if number < 0:
+            number += len(self)
+            if number < 0:
+                raise IndexError(number)
+        width, height = self.sizes[number]
+        item = self.items.get(number)
+        if item is None:
+            item = PageItem(self.view, number, width, height)
+            self.items[number] = item
+        item.setPos((self.width - width) / 2, self.top(number))
+        return item
+
+    def mount(self, number):
+        if number not in self.mounted:
+            item = self[number]
+            self.mounted[number] = item
+            self.view.scene_obj.addItem(item)
+
+    def mount_visible(self):
+        if not self.sizes:
+            return
+        view = self.view
+        visible = view.mapToScene(view.viewport().rect()).boundingRect()
+        first = max(0, self.page_at(visible.top()) - 1)
+        last = min(len(self), self.page_at(visible.bottom()) + 2)
+        needed = set(range(first, last))
+        if view.inline_editor and view.inline_editor.number < len(self):
+            needed.add(view.inline_editor.number)
+        for number in self.mounted.keys() - needed:
+            view.scene_obj.removeItem(self.mounted.pop(number))
+        for number in needed - self.mounted.keys():
+            self.mount(number)
+
+
 class PageItem(QGraphicsItem):
-    def __init__(self, viewer, number):
+    def __init__(self, viewer, number, width, height):
         super().__init__()
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemUsesExtendedStyleOption)
         self.viewer, self.number = viewer, number
-        self.size = qrect(viewer.document.doc[number].rect)
+        self.size = QRectF(0, 0, width, height)
 
     def boundingRect(self):
         return self.size
@@ -32,28 +123,39 @@ class PageItem(QGraphicsItem):
             area = option.exposedRect.intersected(self.size)
             editor=self.viewer.inline_editor
             renderer=editor.background_renderer if editor and editor.number==self.number and editor.background_renderer else self.viewer.renderer
-            renderer.paint(painter,0 if renderer is not self.viewer.renderer else self.number,(area.left(),area.top(),area.right(),area.bottom()))
+            renderer.paint(painter, 0 if renderer is not self.viewer.renderer else self.number,
+                           (area.left(), area.top(), area.right(), area.bottom()),
+                           preview=self.viewer.zoom_settle.isActive() and not editor)
         except Exception as exc:
             painter.setPen(QColor("#a03e3e"))
             painter.drawText(self.size.adjusted(24, 24, -24, -24), Qt.TextFlag.TextWordWrap, str(exc))
-        page = self.viewer.document.doc[self.number]
+        if (self.number not in self.viewer.search_boxes and self.number not in self.viewer.text_boxes
+                and not self.viewer.selection and not self.viewer.ink):
+            return
+        rotation = self.viewer.document.doc[self.number].rotation_matrix
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(255, 194, 58, 90))
         for rect in self.viewer.search_boxes.get(self.number, []):
-            painter.drawRect(qrect(fitz.Rect(rect) * page.rotation_matrix))
+            painter.drawRect(qrect(fitz.Rect(rect) * rotation))
+        active = self.viewer.active_search_result
+        if active and active[0] == self.number:
+            painter.setBrush(QColor(255, 166, 24, 144))
+            painter.setPen(QPen(QColor("#b76707"), 0))
+            painter.drawRect(qrect(fitz.Rect(active[1]) * rotation))
+            painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(63, 130, 244, 82))
         for rect in self.viewer.text_boxes.get(self.number, []):
-            painter.drawRect(qrect(fitz.Rect(rect) * page.rotation_matrix))
+            painter.drawRect(qrect(fitz.Rect(rect) * rotation))
         selected = self.viewer.selection
         if selected and selected[0] == self.number:
             painter.setBrush(QColor(45, 103, 221, 26))
             pen = QPen(QColor("#4e7ec9"), 1, Qt.PenStyle.DashLine)
             pen.setCosmetic(True)
             painter.setPen(pen)
-            painter.drawRect(qrect(fitz.Rect(selected[1]) * page.rotation_matrix))
+            painter.drawRect(qrect(fitz.Rect(selected[1]) * rotation))
         if self.viewer.drag_page == self.number and self.viewer.ink:
             painter.setPen(QPen(self.viewer.ink_color,self.viewer.ink_width))
-            points = [fitz.Point(p) * page.rotation_matrix for p in self.viewer.ink]
+            points = [fitz.Point(p) * rotation for p in self.viewer.ink]
             for a, b in zip(points, points[1:]):
                 painter.drawLine(QPointF(a.x, a.y), QPointF(b.x, b.y))
 
@@ -93,10 +195,11 @@ class PdfView(QGraphicsView):
         self.mode, self.zoom, self.current_page = "select", 1.0, 0
         self.points_to_pixels = self.logicalDpiX() / 72.0
         self.page_gap = 6 / self.points_to_pixels
-        self.items_by_page = []
+        self.items_by_page = PageLayout(self)
         self.renderer = PageRenderer(document)
         self.text_cache = OrderedDict()
         self.text_boxes, self.search_boxes = {}, {}
+        self.active_search_result: tuple[int, tuple[float, ...]] | None = None
         self.selected_text = ""
         self.text_anchor = self.text_focus = self.selection = None
         self.drag_page = self.drag_start = self.drag_pos = None
@@ -106,6 +209,8 @@ class PdfView(QGraphicsView):
         self.press_pos = None
         self.point_dragged = False
         self.annotations_by_page = {}
+        self.annotation_cursor = 0
+        self.annotation_scanned = set()
         self.link_page = None
         self.page_links = []
         self.fit_mode = "width"
@@ -115,10 +220,19 @@ class PdfView(QGraphicsView):
         self.resize_timer = QTimer(self)
         self.resize_timer.setSingleShot(True)
         self.resize_timer.timeout.connect(self.apply_fit)
+        self.zoom_settle = QTimer(self)
+        self.zoom_settle.setSingleShot(True)
+        self.zoom_settle.setInterval(90)
+        self.zoom_settle.timeout.connect(self.viewport().update)
+        self.zoom_anchor = None
         self.scroll_timer = QTimer(self)
         self.scroll_timer.setInterval(25)
         self.scroll_timer.timeout.connect(self._auto_scroll)
-        self.horizontalScrollBar().valueChanged.connect(lambda:self.inline_editor.position() if self.inline_editor else None)
+        self.horizontalScrollBar().valueChanged.connect(self._position_editor)
+
+    def _position_editor(self):
+        if self.inline_editor and not self.rebuilding:
+            self.inline_editor.position()
 
     def clear_selection(self):
         marked = set(self.text_boxes)
@@ -136,20 +250,31 @@ class PdfView(QGraphicsView):
         self.renderer.invalidate_pages(numbers)
         self.clear_selection()
         for number in numbers:
-            entries = self.document.annotations(number)
-            if entries:
-                self.annotations_by_page[number] = entries
-            else:
-                self.annotations_by_page.pop(number, None)
+            self.ensure_annotations(number, refresh=True)
             self.items_by_page[number].update()
         if self.link_page in numbers:
             self.link_page = None
+
+    def ensure_annotations(self, number, refresh=False):
+        if not refresh and (number < self.annotation_cursor or number in self.annotation_scanned):
+            return
+        entries = self.document.annotations(number)
+        if entries:
+            self.annotations_by_page[number] = entries
+        else:
+            self.annotations_by_page.pop(number, None)
+        if number >= self.annotation_cursor:
+            self.annotation_scanned.add(number)
+            while self.annotation_cursor in self.annotation_scanned:
+                self.annotation_scanned.remove(self.annotation_cursor)
+                self.annotation_cursor += 1
 
     def rebuild(self, keep_position=True):
         number = min(self.current_page, max(0, self.document.count - 1)) if keep_position else 0
         center = self.mapToScene(self.viewport().rect().center())
         offset = center - self.items_by_page[number].pos() if keep_position and number < len(self.items_by_page) else None
         self.rebuilding = True
+        self.zoom_settle.stop()
         self.scroll_timer.stop()
         self.renderer.clear()
         self.text_cache.clear()
@@ -158,9 +283,12 @@ class PdfView(QGraphicsView):
         self.drag_page = self.drag_start = None
         self.ink = []
         self.annotations_by_page.clear()
-        if self.document.count:
+        self.annotation_cursor = 0
+        self.annotation_scanned.clear()
+        if 0 < self.document.count <= 12:
             for entry in self.document.annotations():
                 self.annotations_by_page.setdefault(entry["page"], []).append(entry)
+            self.annotation_cursor = self.document.count
         self.link_page = None
         self.page_links.clear()
         if self.inline_editor: self.inline_editor.detach()
@@ -169,16 +297,8 @@ class PdfView(QGraphicsView):
         if not self.document.count:
             self.rebuilding = False
             return
-        maxwidth = max(p.rect.width for p in self.document.doc)
-        y = 0
-        for n, p in enumerate(self.document.doc):
-            item = PageItem(self, n)
-            item.setPos((maxwidth - p.rect.width) / 2, y)
-            self.scene_obj.addItem(item)
-            self.items_by_page.append(item)
-            y += p.rect.height + self.page_gap
-        # Allow the final row of the last page to clear scrollbar rounding.
-        self.scene_obj.setSceneRect(0, 0, maxwidth, y - self.page_gap + 2 / self.transform().m11())
+        self.items_by_page.load(self.document.doc)
+        self.update_scene_bounds()
         self.current_page = number
         if self.fit_mode:
             self.apply_fit(number)
@@ -187,8 +307,9 @@ class PdfView(QGraphicsView):
         else:
             self.verticalScrollBar().setValue(0)
         self.rebuilding = False
+        self.items_by_page.mount_visible()
         self.pageChanged.emit(number)
-        if self.inline_editor: self.inline_editor.position()
+        self._position_editor()
 
     def text_page(self, number):
         key = self.document.revision, number
@@ -209,6 +330,7 @@ class PdfView(QGraphicsView):
         point.x=max(0,min(point.x,page.rect.width-min(144,page.rect.width)))
         point.y=max(0,min(point.y,page.rect.height-30))
         self.inlineStarted.emit()
+        self.items_by_page.mount(number)
         self.inline_editor=InlineTextEditor(self,number,tuple(point))
 
     def begin_inline_edit(self,number,region):
@@ -219,6 +341,7 @@ class PdfView(QGraphicsView):
         except Exception as exc: self.message.emit(str(exc)); return
         from .inline_text import InlineTextEditor
         self.inlineStarted.emit(); self.clear_selection()
+        self.items_by_page.mount(number)
         self.inline_editor=InlineTextEditor(self,number,(0,0),region=region)
         self.viewport().update()
 
@@ -238,6 +361,7 @@ class PdfView(QGraphicsView):
         editor,self.inline_editor=self.inline_editor,None
         if editor:
             editor.dispose()
+            self.items_by_page.mount_visible()
             self.inlineFinished.emit()
         self.viewport().update()
 
@@ -248,12 +372,25 @@ class PdfView(QGraphicsView):
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag if mode == "hand" else QGraphicsView.DragMode.NoDrag)
         self.viewport().setCursor(Qt.CursorShape.OpenHandCursor if mode == "hand" else Qt.CursorShape.IBeamCursor if mode in TEXT_TOOLS else Qt.CursorShape.CrossCursor)
 
-    def set_zoom(self, value, manual=True, anchor=None):
+    def update_scene_bounds(self):
+        layout = self.items_by_page
+        if layout:
+            height = layout.height + (len(layout) - 1) * self.page_gap
+            self.scene_obj.setSceneRect(0, 0, layout.width, height + 2 / self.transform().m11())
+
+    def set_zoom(self, value, manual=True, anchor=None, *, gesture=False):
         if not math.isfinite(value) or (not manual and value <= 0):
             return
-        anchor = anchor or self.viewport().rect().center()
-        before = self.mapToScene(anchor)
-        anchor_page = self.page_at_y(before.y())
+        if anchor is None:
+            anchor = self.viewport().rect().center()
+        hbar, vbar = self.horizontalScrollBar(), self.verticalScrollBar()
+        if gesture and self.zoom_settle.isActive() and self.zoom_anchor == (anchor, hbar.value(), vbar.value()):
+            before = QPointF(self.zoom_origin)
+            anchor_page = self.zoom_origin_page
+        else:
+            before = self.mapToScene(anchor)
+            anchor_page = self.page_at_y(before.y())
+        self.zoom_settle.stop()
         self.zoom = max(.15, min(5, value)) if manual else value
         if manual:
             self.fit_mode = None
@@ -268,21 +405,24 @@ class PdfView(QGraphicsView):
             self.setTransform(QTransform.fromScale(display_zoom, display_zoom))
             # Keep a six-pixel separator and preserve the point under the
             # zoom anchor while earlier page gaps change their scene height.
-            for number, item in enumerate(self.items_by_page):
-                item.setY(item.y() + number * gap_change)
             self.page_gap = gap
-            if self.items_by_page:
-                last = self.items_by_page[-1]
-                self.scene_obj.setSceneRect(0, 0, self.sceneRect().width(), last.y() + last.size.height() + 2 / display_zoom)
+            for number, item in self.items_by_page.mounted.items():
+                item.setY(self.items_by_page.top(number))
+            self.update_scene_bounds()
             before.setY(before.y() + anchor_page * gap_change)
-            center = self.viewport().rect().center()
+            center = QPointF(self.viewport().width() / 2, self.viewport().height() / 2)
             self.centerOn(before + QPointF((center.x() - anchor.x()) / display_zoom, (center.y() - anchor.y()) / display_zoom))
         finally:
             self.fitting = fitting
+        if gesture:
+            # Retain subpixel positions across a gesture despite integer scroll bars.
+            self.zoom_origin, self.zoom_origin_page = before, anchor_page
+            self.zoom_anchor = (anchor, hbar.value(), vbar.value())
+            self.zoom_settle.start()
         self._page_at_center()
         self.zoomChanged.emit(self.zoom)
         self.viewport().update()
-        if self.inline_editor: self.inline_editor.position()
+        self._position_editor()
 
     def fit_width(self):
         self.fit_mode = "width"
@@ -324,34 +464,52 @@ class PdfView(QGraphicsView):
             self.centerOn(center + QPointF(0, anchor_page * (self.page_gap - old_gap)))
         finally:
             self.fitting = False
+        self.items_by_page.mount_visible()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self.inline_editor: self.inline_editor.position()
+        if not self.rebuilding and not self.fitting:
+            self.items_by_page.mount_visible()
+        self._position_editor()
         if self.fit_mode:
             self.resize_timer.start(70)
 
+    def viewportEvent(self, event):
+        if event.type() == QEvent.Type.NativeGesture and event.gestureType() == Qt.NativeGestureType.ZoomNativeGesture:
+            self.set_zoom(self.zoom * (1 + event.value()), anchor=event.position().toPoint(), gesture=True)
+            event.accept()
+            return True
+        return super().viewportEvent(event)
+
     def wheelEvent(self, event):
+        pixels = event.pixelDelta()
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-            delta = event.angleDelta().y() or event.pixelDelta().y()
-            if delta:
-                self.set_zoom(self.zoom * (1.12 if delta > 0 else 1 / 1.12), anchor=event.position().toPoint())
+            steps = (pixels.y() or event.angleDelta().y()) / 120
+            if steps:
+                factor = 1.12 ** max(-12, min(12, steps))
+                self.set_zoom(self.zoom * factor, anchor=event.position().toPoint(), gesture=True)
+            event.accept()
+        elif not pixels.isNull() and not self.inline_editor:
+            for bar, delta in ((self.horizontalScrollBar(), pixels.x()), (self.verticalScrollBar(), pixels.y())):
+                if delta:
+                    bar.setValue(bar.value() - delta)
             event.accept()
         else:
             super().wheelEvent(event)
 
     def page_at_y(self, y):
-        return max(0, bisect_right(self.items_by_page, y + self.page_gap / 2, key=lambda item: item.y()) - 1)
+        return self.items_by_page.page_at(y)
 
     def _page_at_center(self):
-        if self.inline_editor: self.inline_editor.position()
+        self._position_editor()
         if not self.items_by_page or self.rebuilding or self.fitting:
             return
+        self.items_by_page.mount_visible()
         y = self.mapToScene(self.viewport().rect().center()).y()
         number = self.page_at_y(y)
         if number != self.current_page:
-            old_size = self.items_by_page[self.current_page].size.size()
-            new_size = self.items_by_page[number].size.size()
+            old_size = self.items_by_page.sizes[self.current_page]
+            new_size = self.items_by_page.sizes[number]
             self.current_page = number
             self.pageChanged.emit(number)
             if self.fit_mode and old_size != new_size:
@@ -361,9 +519,9 @@ class PdfView(QGraphicsView):
         if not self.items_by_page:
             return
         page = max(0, min(int(page), len(self.items_by_page) - 1))
-        item = self.items_by_page[page]
         if self.fit_mode:
             self.apply_fit(page)
+        item = self.items_by_page[page]
         if destination is not None:
             # MuPDF resolves PDF destinations in the target's rotated display space.
             x, y = destination
@@ -388,20 +546,15 @@ class PdfView(QGraphicsView):
 
     def locate(self, pos, fixed_page=None, nearest=False):
         scene_pos = self.mapToScene(pos)
-        if fixed_page is None:
-            item = next((i for i in self.scene_obj.items(scene_pos) if isinstance(i, PageItem)), None)
-            if item is None and nearest and self.items_by_page:
-                point = fitz.Point(scene_pos.x(), scene_pos.y())
-                item = min(self.items_by_page, key=lambda i: distance_to_rect(point, fitz.Rect(i.pos().x(), i.pos().y(), i.pos().x() + i.size.width(), i.pos().y() + i.size.height())))
-        else:
-            item = self.items_by_page[fixed_page]
-        if item is None:
+        if not self.items_by_page:
             return None
-        p = self.document.doc[item.number]
+        number = self.page_at_y(scene_pos.y()) if fixed_page is None else fixed_page
+        item = self.items_by_page[number]
         local = item.mapFromScene(scene_pos)
         if not nearest and fixed_page is None and not item.size.contains(local):
             return None
-        point = fitz.Point(max(0, min(local.x(), p.rect.width)), max(0, min(local.y(), p.rect.height))) * p.derotation_matrix
+        p = self.document.doc[number]
+        point = fitz.Point(max(0, min(local.x(), item.size.width())), max(0, min(local.y(), item.size.height()))) * p.derotation_matrix
         return item.number, point
 
     def update_text_selection(self):
@@ -618,6 +771,7 @@ class PdfView(QGraphicsView):
         hit = self.locate(position)
         if not hit:
             return
+        self.ensure_annotations(hit[0])
         for entry in reversed(self.annotations_by_page.get(hit[0], ())):
             boxes = entry.get("marked_boxes") or [entry["rect"]]
             if any(fitz.Rect(rect).contains(hit[1]) for rect in boxes):
@@ -666,6 +820,10 @@ class PdfView(QGraphicsView):
                 self.goto(number)
             event.accept()
         elif event.key() == Qt.Key.Key_Escape:
+            if not self.text_boxes and not self.selection and self.window().isFullScreen() and hasattr(self.window(), "toggle_fullscreen"):
+                self.window().toggle_fullscreen()
+                event.accept()
+                return
             self.dragging_text = False
             self.scroll_timer.stop()
             self.clear_selection()

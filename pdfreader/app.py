@@ -1,5 +1,6 @@
 from pathlib import Path
 from bisect import bisect_left
+from time import perf_counter
 import json
 import os
 import sys
@@ -26,12 +27,14 @@ from .pdf_files import export_destination
 from .style import STYLE, prepare_fonts
 from .layout import ReaderLayout
 from .documents import DocumentTabs
+from .opening import OpenQueue
 from .application import FileOpenRouter, choose_output_file
 
 
 class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
     def __init__(self):
         super().__init__()
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.document = PdfDocument()
         self.sessions = []
         self.active_session = None
@@ -46,6 +49,10 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
         self.ocr_state = None
         self.ocr_cancelled = False
         self.ocr_pending_open = None
+        self.ocr_preparation = None
+        self.ocr_prepare_timer = QTimer(self, interval=12)
+        self.ocr_prepare_timer.timeout.connect(self.prepare_ocr)
+        self.ocr_full_language = None
         self.auto_ocr_timer = QTimer(self)
         self.auto_ocr_timer.setSingleShot(True)
         self.auto_ocr_timer.setInterval(450)
@@ -62,6 +69,8 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
         self.search_timer.setSingleShot(True)
         self.search_timer.setInterval(220)
         self.search_timer.timeout.connect(self.search)
+        self.annotation_timer = QTimer(self, interval=12)
+        self.annotation_timer.timeout.connect(self.collect_annotations)
         self.setWindowTitle("PDF Reader")
         self.setMinimumSize(760, 420)
         available = self.screen().availableGeometry()
@@ -70,6 +79,7 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
         if icon_path.exists():
             self.setWindowIcon(QIcon(str(icon_path)))
         self._build_ui()
+        self.open_queue = OpenQueue(self)
         self._build_menus()
         self.ocr_timer = QTimer(self)
         self.ocr_timer.setInterval(350)
@@ -111,6 +121,7 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
         edit.addAction(self.action("字体库…",self.open_font_library))
         edit.addAction(self.action("填写当前页表单…", self.fill_form, document=True))
         page = self.root_menu.addMenu("页面")
+        page.addAction(self.action("跳转到页码…", self.focus_page_number, "Ctrl+G", document=True))
         page.addAction(self.action("顺时针旋转 90°", lambda: self.mutate(lambda: self.document.rotate(self.view.current_page)), "Ctrl+R", edit=True))
         page.addAction(self.action("逆时针旋转 90°", lambda: self.mutate(lambda: self.document.rotate(self.view.current_page, -90)), edit=True))
         page.addAction(self.action("在后面插入空白页", lambda: self.mutate(lambda: self.document.insert_blank(self.view.current_page)), edit=True))
@@ -123,6 +134,9 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
         self.reading_tools_menu = view.addMenu("阅读工具")
         self.reading_tools_menu.addAction(self.mode_actions["select"])
         self.reading_tools_menu.addAction(self.mode_actions["hand"])
+        self.remember_action = self.action("记住阅读位置", self.toggle_positions, checkable=True)
+        self.remember_action.setChecked(self.settings.values.get("remember_position", True) is not False)
+        view.addAction(self.remember_action)
         view.addSeparator()
         view.addAction(self.left_action)
         view.addAction(self.action("显示 / 隐藏侧栏", lambda: self.toggle_panel(None) if self.right.isVisible() else self.toggle_panel("ai"), "F9"))
@@ -140,6 +154,8 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
         help_menu.addAction(self.auto_update)
 
     def set_mode(self, mode, hint):
+        if self.active_session:
+            self.view.selection_actions.dismiss()
         if not self.view.finish_inline_text():
             self.mode_actions[self.view.mode].setChecked(True)
             return
@@ -193,6 +209,7 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
 
     def focus_annotation(self, page, xref):
         self.show_panel("comment")
+        self.update_comments({page})
         for n in range(self.comment_list.count()):
             item = self.comment_list.item(n)
             entry = item.data(Qt.ItemDataRole.UserRole)
@@ -222,6 +239,7 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
     def sync_panel_actions(self, *_):
         for key, widget in [("ai", self.ai), ("comment", self.comments)]:
             self.panel_actions[key].setChecked(self.right.isVisible() and self.right.currentWidget() is widget)
+        self.schedule_annotations()
 
     def ask_selection(self):
         self.show_panel("ai")
@@ -230,15 +248,43 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
         self.ai.update_preview()
         self.ai.input.setFocus()
 
+    def jump_from_ai(self, number):
+        if 0 <= number < self.document.count and self.view.finish_inline_text():
+            self.view.goto(number)
+            self.view.setFocus()
+
     def open_ai_history(self, path, state):
-        if self.open_file(path):
-            self.ai.cancel()
-            self.ai.restore_state(state)
-            self.ai.flush()
+        identity, key = state.get("conversation_id"), state.get("document_key")
+        if not identity or not key:
+            return
+
+        def restore():
+            ai = self.ai
+            if ai.closed or ai.document_key != key:
+                return
             self.show_panel("ai")
+            if ai.conversation_id == identity:
+                return
+            if ai.job or ai.preparation:
+                self.status_label.setText("当前对话仍在处理中，已保留。请稍后再打开历史记录。")
+                return
+            if not ai.flush():
+                self.status_label.setText("当前对话未能保存，已保留草稿。")
+                return
+            latest = ai.store.load(identity) if ai.store else None
+            if not latest or latest["document_key"] != key:
+                self.status_label.setText("这条对话已不可用，已保留当前对话。")
+                return
+            ai.restore_state(latest)
+            ai.flush()
+
+        self.open_queue.enqueue([path], restore)
 
     def show_search(self):
         self.search_bar.show()
+        selected = self.view.selected_text.strip()
+        if selected and len(selected) <= 100 and len(selected.splitlines()) == 1:
+            self.search_input.setText(selected)
         self.search_input.setFocus()
         self.search_input.selectAll()
 
@@ -248,6 +294,7 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
         self.search_running = False
         self.search_bar.hide()
         self.view.search_boxes.clear()
+        self.view.active_search_result = None
         self.search_results.clear()
         self.search_query = ""
         self.search_index = -1
@@ -257,6 +304,8 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
 
     def schedule_search(self):
         self.search_generation += 1
+        self.search_running = False
+        self.search_query = ""
         self.search_timer.start()
 
     def dragEnterEvent(self, event):
@@ -309,6 +358,7 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
             self.search_query = ""
             self.search_count.clear()
             self.view.search_boxes.clear()
+            self.view.active_search_result = None
             self.search_results.clear()
             self.search_index = -1
             self.view.rebuild(keep_position)
@@ -327,6 +377,7 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
             return False
         if not preserve_draft and not self.view.finish_inline_text(): return False
         resume_ocr = self.auto_ocr.isChecked() and (self.auto_ocr_timer.isActive()
+                      or self.ocr_preparation is not None
                       or (self.ocr_process is not None and (not self.ocr_cancelled or self.ocr_pending_open == self.document_epoch)))
         self.cancel_ocr()
         revision = self.document.revision
@@ -338,6 +389,8 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
             return True
         except Exception as exc:
             if preserve_draft:
+                if self.document.revision != revision:
+                    self.update_state()
                 self.view.inline_editor.show_error(str(exc))
             else:
                 self.after_change()
@@ -386,6 +439,20 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
         self.previous_action.setEnabled(bool(self.document.count and number > 0))
         self.next_action.setEnabled(number + 1 < self.document.count)
         self.ai.update_preview()
+
+    def focus_page_number(self):
+        self.page_spin.setFocus()
+        self.page_spin.selectAll()
+
+    def toggle_fullscreen(self):
+        if self.isFullScreen():
+            if getattr(self, "was_maximized", False):
+                self.showMaximized()
+            else:
+                self.showNormal()
+        else:
+            self.was_maximized = self.isMaximized()
+            self.showFullScreen()
 
     def commit_page(self):
         self.page_spin.lineEdit().setModified(False)
@@ -436,10 +503,13 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
             raise ValueError("此 PDF 限制了内容提取，无法附加给 AI。")
         info = self.ai_document_info()
         info.update(mode=mode, label_page=self.view.current_page, page=self.view.current_page if mode else 0)
-        # Take an uncompressed snapshot on the owner thread. Font interpretation,
-        # rasterization and compression then happen in a separate process.
         if mode:
-            raw = self.document.doc.tobytes(encryption=fitz.PDF_ENCRYPT_NONE, no_new_id=True)
+            doc = self.document.doc
+            if (isinstance(doc.stream, bytes) and not doc.is_dirty and not doc.is_repaired
+                    and not self.document.password and not doc.metadata.get("encryption")):
+                raw = doc.stream
+            else:
+                raw = doc.tobytes(encryption=fitz.PDF_ENCRYPT_NONE, no_new_id=True)
         else:
             with fitz.open() as page_doc:
                 page_doc.insert_pdf(self.document.doc, from_page=self.view.current_page, to_page=self.view.current_page)
@@ -520,7 +590,38 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
         else:
             self.status_label.setText("这里没有文字块；扫描页请先 OCR，或使用「加文字」单击放置文字框。")
 
+    def schedule_annotations(self):
+        if (self.view.annotation_cursor < self.document.count and not self.right.isHidden()
+                and self.right.currentWidget() is self.comments):
+            if not self.annotation_timer.isActive():
+                self.annotation_timer.start()
+        else:
+            self.annotation_timer.stop()
+
+    def collect_annotations(self):
+        if QApplication.activeModalWidget():
+            return
+        pages = set()
+        deadline = perf_counter() + .004
+        try:
+            for _ in range(24):
+                number = self.view.annotation_cursor
+                if number >= self.document.count:
+                    break
+                self.view.ensure_annotations(number)
+                if number in self.view.annotations_by_page:
+                    pages.add(number)
+                if perf_counter() >= deadline:
+                    break
+        except Exception as exc:
+            self.annotation_timer.stop()
+            self.status_label.setText("读取批注失败：" + str(exc))
+            return
+        if pages or self.view.annotation_cursor >= self.document.count:
+            self.update_comments(pages)
+
     def update_comments(self, pages=None):
+        self.schedule_annotations()
         if pages is None:
             self.comment_list.clear()
             pages = self.view.annotations_by_page
@@ -539,7 +640,8 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
                 self.comment_list.insertItem(row, self.comment_item(entry))
                 row += 1
         if not self.comment_list.count():
-            item = QListWidgetItem("还没有批注\n使用高亮、评论或画笔记录你的想法。")
+            item = QListWidgetItem("正在查找批注…" if self.view.annotation_cursor < self.document.count
+                                   else "还没有批注\n使用高亮、评论或画笔记录你的想法。")
             item.setFlags(Qt.ItemFlag.NoItemFlags)
             self.comment_list.addItem(item)
 
@@ -578,8 +680,9 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
             return
         self.search_timer.stop()
         query = self.search_input.text().strip()
-        if query and query == self.search_query and self.search_results and not self.search_running:
-            self.next_search(1)
+        if query and query == self.search_query and (self.search_results or self.search_running):
+            if self.search_results:
+                self.next_search(1)
             return
         self.search_generation += 1
         generation = self.search_generation
@@ -587,6 +690,7 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
         self.search_running = bool(query)
         self.search_results.clear()
         self.view.search_boxes.clear()
+        self.view.active_search_result = None
         self.search_index = -1
         self.search_count.clear()
         if not query:
@@ -595,18 +699,28 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
         def batch(first):
             if generation != self.search_generation:
                 return
-            last = min(first + 12, self.document.count)
-            for number in range(first, last):
-                boxes = self.document.doc[number].search_for(query)
+            deadline = perf_counter() + .005
+            last = first
+            for number in range(first, min(first + 12, self.document.count)):
+                try:
+                    boxes = self.document.doc[number].search_for(query)
+                except Exception as exc:
+                    self.search_running = False
+                    self.search_count.setText("查找中断")
+                    self.status_label.setText(f"第 {number + 1} 页查找失败：{exc}")
+                    return
                 if boxes:
                     self.view.search_boxes[number] = [tuple(r) for r in boxes]
                     self.search_results.extend((number, tuple(r)) for r in boxes)
+                last = number + 1
+                if perf_counter() >= deadline:
+                    break
             if self.search_index < 0 and self.search_results:
                 self.next_search(1)
             self.view.viewport().update()
             if last < self.document.count:
                 self.search_count.setText(f"{len(self.search_results)} · 查找中")
-                QTimer.singleShot(0, lambda: batch(last))
+                QTimer.singleShot(5, self, lambda: batch(last))
             else:
                 self.search_running = False
                 self.search_count.setText(f"{self.search_index + 1} / {len(self.search_results)}" if self.search_results else "没有结果")
@@ -618,7 +732,9 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
             return
         self.search_index = (self.search_index + delta) % len(self.search_results)
         number, rect = self.search_results[self.search_index]
+        self.view.active_search_result = (number, rect)
         self.view.goto(number, rect)
+        self.view.viewport().update()
         self.search_count.setText(f"{self.search_index + 1} / {len(self.search_results)}")
         self.status_label.setText(f"搜索结果 {self.search_index + 1} / {len(self.search_results)} · 第 {number + 1} 页")
 
@@ -700,6 +816,7 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
             self.cancel_ocr()
 
     def start_ocr(self, pages=None, automatic=False):
+        from .ocr import OcrPreparation
         if not self.document.count or (automatic and not self.auto_ocr.isChecked()):
             return
         if self.view.inline_editor is not None:
@@ -708,36 +825,87 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
         if automatic and QApplication.activeModalWidget() is not None:
             self.schedule_auto_ocr()
             return
+        if self.ocr_preparation is not None:
+            if automatic:
+                return
+            self.cancel_ocr()
         if self.ocr_process is not None:
             if automatic:
                 self.ocr_pending_open = self.document_epoch
             else:
                 self.status_label.setText("OCR 正在进行，请等待或取消当前任务。")
             return
+        self.auto_ocr_timer.stop()
+        language = self.language.currentData()
+        if (automatic and pages is None and self.active_session
+                and self.active_session.ocr_checked_state == (self.document.state, language)):
+            return
         try:
             self.document.require_permission()
-            pages = self.document.scan_candidates() if pages is None else [p for p in pages if len(self.document.doc[p].get_text().strip()) < 4]
+            requested = None if pages is None else tuple(pages)
+            self.ocr_preparation = OcrPreparation(self.document, self.document_epoch, requested, language, automatic)
+            self.ocr_position = (self.view.horizontalScrollBar().value(), self.view.verticalScrollBar().value())
+            if not automatic:
+                self.status_label.setText("正在检查需要 OCR 的页面…")
+                self.ocr_stop_action.setVisible(True)
+            self.ocr_prepare_timer.start(12)
+        except Exception as exc:
+            if automatic:
+                self.status_label.setText("自动 OCR 未启动：" + str(exc))
+            else:
+                self.error(exc)
+
+    def prepare_ocr(self):
+        prep = self.ocr_preparation
+        if prep is None:
+            return
+        if (prep.state != (self.document_epoch, self.document.state) or self.view.inline_editor is not None
+                or (prep.automatic and not self.auto_ocr.isChecked())):
+            self.cancel_ocr()
+            return
+        position = (self.view.horizontalScrollBar().value(), self.view.verticalScrollBar().value())
+        if (position != self.ocr_position or QApplication.activeModalWidget() is not None or self.view.zoom_settle.isActive()
+                or self.view.resize_timer.isActive() or self.view.scroll_timer.isActive()):
+            self.ocr_position = position
+            self.ocr_prepare_timer.start(100)
+            return
+        if self.ocr_prepare_timer.interval() != 12:
+            self.ocr_prepare_timer.setInterval(12)
+        try:
+            if prep.checked < prep.total:
+                prep.scan(self.document)
+                if prep.checked < prep.total:
+                    return
+            pages = prep.candidates
             if not pages:
-                if not automatic:
+                if prep.requested is None and self.active_session:
+                    self.active_session.ocr_checked_state = (self.document.state, prep.language)
+                self.cancel_ocr()
+                if not prep.automatic:
                     self.status_label.setText("没有需要识别的页面，现有文字层无需重复 OCR。")
                 return
-            language = self.language.currentData()
-            for code in language.split("+"):
-                if not (tessdata_path() / f"{code}.traineddata").exists():
-                    raise PdfError(f"缺少离线 OCR 模型：{code}.traineddata")
-            self.settings.values["language"] = language
-            self.settings.save()
-            self.ocr_temp = QTemporaryDir(str(data_root() / "ocr-XXXXXX"))
-            if not self.ocr_temp.isValid():
-                raise PdfError("无法创建 OCR 临时目录。")
+            if prep.source is None:
+                for code in prep.language.split("+"):
+                    if not (tessdata_path() / f"{code}.traineddata").exists():
+                        raise PdfError(f"缺少离线 OCR 模型：{code}.traineddata")
+                if self.settings.values.get("language") != prep.language:
+                    self.settings.values["language"] = prep.language
+                    self.settings.save()
+                self.ocr_temp = QTemporaryDir(str(data_root() / "ocr-XXXXXX"))
+                if not self.ocr_temp.isValid():
+                    raise PdfError("无法创建 OCR 临时目录。")
+                prep.begin_snapshot(self.document.doc, Path(self.ocr_temp.path()))
+                self.ocr_stop_action.setVisible(True)
+                return
+            if not prep.copy_chunk(self.document.doc):
+                return
             directory = Path(self.ocr_temp.path())
-            # A decrypted, private temporary snapshot is needed by the worker.
-            (directory / "input.pdf").write_bytes(self.document.doc.tobytes())
-            self.ocr_state = (self.document_epoch, self.document.state)
+            self.ocr_state = prep.state
+            self.ocr_full_language = prep.language if prep.requested is None else None
             self.ocr_buffer = ""
             self.ocr_cancelled = False
             self.ocr_process = QProcess(self)
-            args = ["--ocr-worker", str(directory / "input.pdf"), str(directory / "layers"), json.dumps(pages), language]
+            args = ["--ocr-worker", str(prep.source), str(directory / "layers"), "@pages.json", prep.language]
             if not getattr(sys, "frozen", False):
                 args.insert(0, str(resource_root() / "main.py"))
             self.ocr_process.setProgram(sys.executable)
@@ -750,10 +918,13 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
             self.ocr_progress_action.setVisible(True)
             self.ocr_stop_action.setVisible(True)
             self.status_label.setText(f"本地 OCR · 正在识别 {len(pages)} 页，阅读可继续")
-            self.ocr_process.start()
+            self.ocr_prepare_timer.stop()
+            self.ocr_preparation = None
             self.ocr_timer.start()
+            self.ocr_process.start()
         except Exception as exc:
-            if not automatic:
+            self.cancel_ocr()
+            if not prep.automatic:
                 self.error(exc)
             else:
                 self.status_label.setText("自动 OCR 未启动：" + str(exc))
@@ -815,6 +986,8 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
                 self.status_label.setText(f"OCR 完成 · {len(result)} 页已添加可搜索文字层，请保存文档")
             else:
                 self.status_label.setText("OCR 完成，但没有识别到文字。")
+            if self.ocr_full_language and self.active_session:
+                self.active_session.ocr_checked_state = (self.document.state, self.ocr_full_language)
         except Exception as exc:
             self.error(exc)
         finally:
@@ -829,6 +1002,14 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
     def cancel_ocr(self):
         self.auto_ocr_timer.stop()
         self.ocr_pending_open = None
+        self.ocr_prepare_timer.stop()
+        if self.ocr_preparation:
+            self.ocr_preparation.close()
+            self.ocr_preparation = None
+            self.ocr_stop_action.setVisible(False)
+            if self.ocr_temp:
+                self.ocr_temp.remove()
+                self.ocr_temp = None
         if self.ocr_process:
             self.ocr_cancelled = True
             self.ocr_process.kill()
@@ -914,12 +1095,12 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
     def show_help(self):
         text = ("PDF Reader " + __version__ + "\n\n"
                 "多文档：可一次打开或拖入多份 PDF；两份起在底部左侧显示标签，支持拖动排序。Ctrl+Tab 切换，Ctrl+W 关闭当前文档。各自保留位置、缩放、撤销和 AI 会话。\n\n"
-                "阅读：页间保留浅灰细缝。阅读区内 ↑/↓ 跳上一页/下一页，PgUp/PgDn 滚动一屏，滚轮连续滚动，Ctrl+滚轮缩放；抓手在菜单“视图 → 阅读工具”中。左侧缩略图与目录跳页；Ctrl+F 搜索。\n\n"
+                "阅读：↑/↓ 跳页，PgUp/PgDn 滚动一屏，Ctrl+滚轮缩放。Ctrl+G 输入页码，Ctrl+F 查找选中文字。菜单“视图”可以切换抓手或关闭阅读位置记忆。\n\n"
                 "批注：高亮和画笔旁的箭头可选颜色、画笔粗细。先划词，再点高亮或注释。没有选区时，注释工具单击页面放置便笺；右侧双击可修改备注。\n\n"
                 "编辑：加文字单击放置，直接输入并随内容扩展；插图先拖框。改文字点击文字行或拖框。优先保留原字体、字号和颜色；原字体不可用时自动用默认字体并保留字号和颜色。复杂排版不会自动重排。\n\n"
                 "签名：单击放置或拖框选择区域，可手写、键入姓名或导入 PNG / JPEG。保存的是可见内容，不是证书数字签名。\n\n"
                 "OCR：内置中英识别，当前文档的扫描页默认自动识别，结果需保存。切换标签会停止当前识别，切回后自动重新识别未完成的页面。\n\n"
-                "AI：在侧栏右上角 … 配置连接。回复支持 Markdown。新对话默认整份 PDF 背景 + 当前页截图 + 选区，只在点击发送时请求服务。每轮携带全文和最近对话；DeepSeek 自动将 PDF 转为逐页文字与图片；其他服务不支持 PDF 时可改用全文文字。被截断的回答可点击继续。输入框 ＋ 可调整范围，点标签预览；旧的单页截图不重发。\n\n"
+                "AI：在侧栏右上角 … 配置连接。划词后点“问 AI”，可起草解释或翻译。输入框 ＋ 可调整范围，点标签预览。新对话默认每轮携带全文、当前页截图、选区和最近对话。仅发送时请求服务。回复支持 Markdown，点击引用页码跳到原文，截断时可以继续。\n\n"
                 "聊天记录：SQLite 自动保存到本机，系统账户保护的本机加密；重新打开同一 PDF 可继续。侧栏时钟查看历史，… 新建、导出或删除；所有本机记录包含已关闭及未保存 PDF 的对话。密钥不写入聊天数据库。联网服务的数据政策由服务提供方决定。\n\n"
                 "更新：启动时检查 GitHub，有新版本时工具栏右侧出现蓝色下载按钮。源码运行会拉取更新并重启，安装版打开下载页。可在“帮助 → 自动检查更新”关闭。\n\n"
                 "范围：本版本提供主要阅读与编辑流程。暂不包含证书签章、PDF/A 校验、XFA、专业印前处理及 Word 排版转换。")
@@ -995,9 +1176,12 @@ class MainWindow(DocumentTabs, ReaderLayout, QMainWindow):
         self.search_generation += 1
         self.search_timer.stop()
         self.thumbnails.timer.stop()
+        self.annotation_timer.stop()
+        self.open_queue.shutdown()
         if self.ocr_process:
             self.ocr_process.waitForFinished(2000)
         self.ai.shutdown()
+        self.remember_positions(self.sessions)
         for session in self.sessions:
             session.view.resize_timer.stop()
             session.view.scroll_timer.stop()

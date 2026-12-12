@@ -1,7 +1,9 @@
 """Coordinate local PDF ownership and verified, atomic file replacements."""
 from contextlib import contextmanager
+from dataclasses import dataclass
 import errno
 import hashlib
+from io import BytesIO
 import os
 from pathlib import Path
 import shutil
@@ -21,6 +23,44 @@ class PdfError(Exception):
 
 class FileConflict(PdfError):
     pass
+
+
+@dataclass(frozen=True, slots=True)
+class PdfSnapshot:
+    path: Path
+    canonical: str
+    stat: os.stat_result
+    data: bytes
+    digest: bytes
+
+    def check_current(self):
+        current = self.path.stat()
+        if (not os.path.samestat(current, self.stat) or current.st_size != len(self.data)
+                or current.st_size != self.stat.st_size or current.st_mtime_ns != self.stat.st_mtime_ns):
+            raise FileConflict(f"“{self.path.name}”在读取期间发生变化，请重新打开。")
+
+
+def read_pdf(path, cancelled=None):
+    path = Path(path).resolve()
+    canonical = canonical_document_path(path)
+    with path.open("rb") as stream:
+        stat = os.fstat(stream.fileno())
+        digest = hashlib.sha256()
+        if cancelled is None:
+            data = stream.read()
+            digest.update(data)
+        else:
+            with BytesIO() as buffer:
+                while not cancelled.is_set():
+                    chunk = stream.read(2 * 1024 * 1024)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    buffer.write(chunk)
+                if cancelled.is_set():
+                    return None
+                data = buffer.getvalue()
+    return PdfSnapshot(path, canonical, stat, data, digest.digest())
 
 
 def file_digest(path):
@@ -49,6 +89,9 @@ class OpenFileLease:
 
     def owns_identity(self, stat):
         return bool(stat.st_ino and f"file:{stat.st_dev}:{stat.st_ino}" in self.locks)
+
+    def matches_snapshot(self, snapshot):
+        return "path:" + snapshot.canonical in self.locks or self.owns_identity(snapshot.stat)
 
     @classmethod
     def acquire(cls, path, stat, *owners, case_probe=None):

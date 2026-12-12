@@ -73,6 +73,15 @@ class DocumentStrip(QWidget):
 
 
 class DocumentTabBar(QTabBar):
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.MiddleButton:
+            index = self.tabAt(event.position().toPoint())
+            if index >= 0:
+                self.tabCloseRequested.emit(index)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
     def minimumSizeHint(self):
         return QSize(120, 36)
 
@@ -271,7 +280,6 @@ class ReaderLayout:
         self.document_tabs.setDrawBase(False)
         self.document_tabs.setExpanding(False)
         self.document_tabs.setMovable(True)
-        self.document_tabs.setTabsClosable(True)
         self.document_tabs.setElideMode(Qt.TextElideMode.ElideMiddle)
         self.document_tabs.setUsesScrollButtons(True)
         self.document_tabs.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -324,6 +332,7 @@ class ReaderLayout:
                           document_provider=self.ai_document_context, document_info=self.ai_document_info,
                           finish_edit=lambda: self.view.finish_inline_text())
         self.ai.historyOpenRequested.connect(self.open_ai_history)
+        self.ai.pageRequested.connect(self.jump_from_ai)
         self.right.addTab(self.ai, icon("ai"), "AI")
         self.comments = QWidget()
         cl = QVBoxLayout(self.comments)
@@ -381,6 +390,7 @@ class ReaderLayout:
         self.page_spin.setToolTip("页码 · 输入后按 Enter 跳转")
         self.page_spin.setAccessibleName("页码")
         self.page_spin.editingFinished.connect(self.commit_page)
+        self.page_spin.lineEdit().returnPressed.connect(lambda: self.view.setFocus())
         self.footer.addWidget(self.page_spin)
         self.page_total = QLabel(" / 0 ")
         self.page_total.setObjectName("muted")
@@ -405,7 +415,7 @@ class ReaderLayout:
         self.toolbar_action(self.footer, "fit_width", "适合宽度", self.fit_width, "Ctrl+0", document=True)
         self.toolbar_action(self.footer, "fit_page", "适合整页", lambda: self.view.fit_page(), "Ctrl+9", document=True)
         self.footer.addSeparator()
-        self.toolbar_action(self.footer, "fullscreen", "全屏", lambda: self.showNormal() if self.isFullScreen() else self.showFullScreen(), "F11")
+        self.toolbar_action(self.footer, "fullscreen", "全屏", self.toggle_fullscreen, "F11")
 
     def make_welcome(self):
         widget = QWidget()
@@ -429,7 +439,7 @@ class ReaderLayout:
         layout.addWidget(open_button, 0, Qt.AlignmentFlag.AlignCenter)
         row = QHBoxLayout()
         row.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        for label, callback in [("新建文档", self.new_document), ("试读示例", lambda: self.open_file(str(resource_root() / "samples" / "welcome.pdf")))]:
+        for label, callback in [("新建文档", self.new_document), ("试读示例", lambda: self.open_files([resource_root() / "samples" / "welcome.pdf"]))]:
             button = QPushButton(label)
             button.setObjectName("textButton")
             button.clicked.connect(callback)
