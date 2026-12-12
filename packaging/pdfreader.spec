@@ -1,18 +1,20 @@
 # Native builds only: each runner packages libraries for its own architecture.
 from pathlib import Path
+import runpy
 import sys
 root = Path(SPECPATH).parent
-version = "0.8.7"
+version = runpy.run_path(str(root / "pdfreader/__init__.py"))["__version__"]
 mac = sys.platform == "darwin"
 datas = [(str(root / "assets"), "assets"), (str(root / "samples"), "samples"),
          (str(root / "work/dependency-licenses"), "dependency-licenses")]
 binaries = []
 if sys.platform == "win32":
-    # A venv made from Conda can import _sqlite3, but PyInstaller does not
-    # search the base environment's Library/bin for its dependent DLL.
-    sqlite_dll = Path(sys.base_prefix) / "Library" / "bin" / "sqlite3.dll"
-    if sqlite_dll.is_file():
-        binaries.append((str(sqlite_dll), "."))
+    # PyInstaller cannot infer a Conda base environment from a nested venv.
+    runtime = Path(sys.base_prefix) / "Library" / "bin"
+    if (Path(sys.base_prefix) / "conda-meta").is_dir():
+        for pattern in ("sqlite3.dll", "ffi-*.dll", "libbz2.dll", "libexpat.dll",
+                        "libssl-*.dll", "libcrypto-*.dll", "zlib.dll", "liblzma.dll"):
+            binaries.extend((str(dll), ".") for dll in runtime.glob(pattern))
 if mac:
     datas += [(str(root / name), ".") for name in ("README.md", "LICENSE", "THIRD_PARTY.md", "CHANGELOG.md", "DEVELOPMENT.md", "VALIDATION.md", "VALIDATION.json")]
     datas += [(str(root / "licenses"), "licenses"), (str(root / "plugins"), "plugins"),

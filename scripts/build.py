@@ -15,14 +15,18 @@ DOCS = ("README.md", "LICENSE", "THIRD_PARTY.md", "CHANGELOG.md", "DEVELOPMENT.m
 
 
 def run(*args, **kwargs):
+    result = None
+    if "--smoke-test" in args:
+        result = Path(args[args.index("--smoke-test") + 1]) / "result.json"
+        previous = result.stat().st_mtime_ns if result.is_file() else None
     try:
         subprocess.run([str(a) for a in args], cwd=ROOT, check=True, **kwargs)
     except subprocess.CalledProcessError:
-        if "--smoke-test" in args:
-            result = Path(args[args.index("--smoke-test") + 1]) / "result.json"
-            if result.exists():
-                print(result.read_text(encoding="utf-8"), flush=True)
+        if result and result.is_file() and result.stat().st_mtime_ns != previous:
+            print(result.read_text(encoding="utf-8"), flush=True)
         raise
+    if result and (not result.is_file() or result.stat().st_mtime_ns == previous):
+        raise RuntimeError(f"Smoke test did not produce a fresh report: {result}")
 
 
 def licenses():
