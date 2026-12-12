@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
 
 from .ai import AIJob, validate_endpoint, history_for_request
 from .application import shortcut_text, choose_output_file
-from .chat_markdown import ChatView, answer_html, markdown_html
+from .chat_markdown import CHAT_FONT, CODE_FONT, ChatView, answer_html, markdown_html
 from .chat_store import ChatStore, document_key
 from .ai_context import background_message, document_mode
 from .dialogs import AISettingsDialog, DisposableDialog
@@ -708,7 +708,10 @@ class AIPanel(QWidget):
         selection = self.chat.current_selection() if not force_bottom and not self.restoring else None
         bottom, position = force_bottom or (not selection and bar.maximum() - bar.value() < 24), bar.value()
         pages = self.document_info().get("pages", 0)
-        parts = ["<html><head><style>body{font-family:'Microsoft YaHei UI';font-size:14px;color:#343e4c}p{margin-top:8px;margin-bottom:10px}h1{font-size:20px}h2{font-size:17px}h3{font-size:15px}pre,code{font-family:Consolas;background-color:#edf1f6}a{color:#527bc2}th,td{padding:6px}blockquote{color:#66758a}</style></head><body>"]
+        parts = [f"<html><head><style>body{{font-family:'{CHAT_FONT}';font-size:14px;color:#343e4c}}"
+                 "p{margin-top:8px;margin-bottom:10px}h1{font-size:20px}h2{font-size:17px}h3{font-size:15px}"
+                 f"pre,code{{font-family:{CODE_FONT};background-color:#edf1f6}}"
+                 "a{color:#527bc2}th,td{padding:6px}blockquote{color:#66758a}</style></head><body>"]
         if not self.entries:
             heading = "想先读懂哪一段？" if pages else "想问点什么？"
             hint = "划选文字，或用下方快捷提问起草问题。<br>发送前可用 ＋ 调整附件范围。" if pages else "直接提问，或打开 PDF 一起阅读。"
@@ -720,7 +723,7 @@ class AIPanel(QWidget):
                 parts.append("<table width='100%' cellspacing='0' cellpadding='10' bgcolor='#edf2fa'><tr><td>" + html.escape(text).replace("\n", "<br>") + label + "</td></tr></table>")
             elif role == "assistant":
                 live = self.job and index == len(self.entries) - 1
-                copy_link = "" if live or not text else f"&nbsp;&nbsp; <a href='answer:{index}' style='color:#697d9d;text-decoration:none'>复制</a>"
+                copy_link = "" if not (live or text) else f"&nbsp;&nbsp; <a href='answer:{index}' style='color:#697d9d;text-decoration:none'>复制</a>"
                 parts.append(f"<p style='color:#75859c;font-size:11px;margin-top:18px'>AI{copy_link}</p>")
                 if live:
                     break
@@ -923,7 +926,9 @@ class AIPanel(QWidget):
             self.continue_from = value
         elif reason not in (None, "stop"):
             self.entries.append(("info", "服务提前结束了回答（" + str(reason) + "），已有内容已保留。"))
-        self.finish()
+        retained = (reason in (None, "stop") and self.answer == value and
+                    self.chat.finish_paragraphs(value, self.document_info().get("pages", 0)))
+        self.finish(retained)
 
     def on_failed(self, value, generation):
         if generation != self.generation or not self.job:
@@ -945,12 +950,13 @@ class AIPanel(QWidget):
         self.jobs=[running for running in self.jobs if running is not job]
         if job: job.deleteLater()
 
-    def finish(self):
+    def finish(self, retained=False):
         self.render_timer.stop()
         self.job = None
         self.jobs = [j for j in self.jobs if j.thread and j.thread.is_alive()]
         self.set_idle()
-        self.render()
+        if not retained:
+            self.render()
         self.flush()
 
     def continue_answer(self):

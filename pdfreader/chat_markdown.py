@@ -3,10 +3,13 @@ import html
 import re
 from collections import OrderedDict
 import sys
-import platform
 from PySide6.QtCore import QByteArray
 from PySide6.QtGui import QFont, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextDocument
 from PySide6.QtWidgets import QTextBrowser
+
+
+CHAT_FONT = "PingFang SC" if sys.platform == "darwin" else "Microsoft YaHei UI"
+CODE_FONT = "Menlo" if sys.platform == "darwin" else "Consolas"
 
 
 class PrivateDocument(QTextDocument):
@@ -34,12 +37,12 @@ def markdown_html(text):
 
 def _render_markdown(text):
     document = PrivateDocument()
-    document.setDefaultFont(QFont("PingFang SC" if platform.system()=="Darwin" else "Microsoft YaHei UI",10))
+    document.setDefaultFont(QFont(CHAT_FONT, 10))
     document.setMarkdown(text, QTextDocument.MarkdownFeature.MarkdownDialectGitHub |
                          QTextDocument.MarkdownFeature.MarkdownNoHTML)
     body = re.search(r"<body[^>]*>(.*)</body>", document.toHtml(), re.S)
     rendered = body.group(1) if body else html.escape(text)
-    rendered = rendered.replace("font-family:'monospace'", "font-family:'Consolas'")
+    rendered = rendered.replace("font-family:'monospace'", f"font-family:'{CODE_FONT}'")
     rendered = rendered.replace("margin-top:6px", "margin-top:8px").replace("margin-bottom:6px", "margin-bottom:10px")
     rendered = rendered.replace('border-collapse:collapse;', 'border-collapse:collapse; border:1px solid #dfe5ee;')
     # Only the reader may create internal links for page jumps and attachments.
@@ -88,6 +91,7 @@ def _settled_end(text):
 class ChatView(QTextBrowser):
     def __init__(self):
         super().__init__()
+        self._settled = self._plain_end = 0
         self.setDocument(PrivateDocument(self))
         self.setOpenLinks(False)
         self.setOpenExternalLinks(False)
@@ -119,6 +123,15 @@ class ChatView(QTextBrowser):
         self._answer_anchor = cursor.position()
         self._settled = self._plain_end = 0
         cursor.insertHtml('<span style="color:#8994a5">正在思考…</span>')
+
+    def finish_paragraphs(self, text, pages):
+        if not self._settled or self._plain_end or len(text) - self._settled > 8192:
+            return False
+        if re.search(r"(?m)^(?:[ \t]|[#>*+~-]|\d+[.)]\s)|[|\[\]<>]|```", text):
+            return False
+        self.stream_answer(text, pages)
+        self._settled = 0
+        return True
 
     def stream_answer(self, text, pages):
         bar = self.verticalScrollBar()

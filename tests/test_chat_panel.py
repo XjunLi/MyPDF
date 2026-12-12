@@ -271,6 +271,24 @@ def test_answer_page_references_stay_local_and_ignore_code_or_bad_pages(reader, 
     assert jumps == [1]
 
 
+def test_stream_done_keeps_rendered_paragraphs_and_valid_page_links(reader, monkeypatch):
+    ai = reader.ai
+    ai.set_attachment(0)
+    ai.input.setPlainText("Question")
+    ai.send()
+    answer = "Read **第 2 页** carefully.\n\n" * 100
+    ai.job.chunk.emit(answer)
+    ai.render_stream()
+    ai.job.chunk.emit("A final **result**.")
+    with monkeypatch.context() as m:
+        m.setattr(ai.chat, "setHtml", lambda *_: pytest.fail("Rebuilt settled answer"))
+        ai.job.finished.emit(answer + "A final **result**.")
+    assert ai.chat.toPlainText().count("carefully.") == 100
+    assert ai.chat.document().find("第 2 页").charFormat().anchorHref() == "pdfpage:2"
+    assert ai.chat.document().find("result").charFormat().fontWeight() >= 600
+    assert ai.chat.document().find("复制").charFormat().anchorHref() == "answer:1"
+
+
 def test_streaming_reuses_history_and_keeps_long_answer_readable(reader, qapp, monkeypatch):
     ai = reader.ai
     ai.set_attachment(0)
